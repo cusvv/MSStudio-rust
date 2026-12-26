@@ -749,15 +749,28 @@ impl Session {
     }
 
     pub fn stop(&self) {
+        self.close_if(Status::live);
+    }
+
+    /// Повторное, явно подтверждённое завершение уже останавливаемого сеанса.
+    /// Повторная проверка атомарна: не закрываем процесс, если штатный запрос
+    /// завершился или был отклонён, пока пользователь видел подтверждение.
+    pub fn force_stop(&self) -> bool {
+        self.close_if(|status| *status == Status::Stopping)
+    }
+
+    fn close_if(&self, eligible: impl FnOnce(&Status) -> bool) -> bool {
         let mut status = self.shared.mail.status.lock().unwrap();
-        if status.live() && *status != Status::Closing {
-            *status = Status::Closing;
-            self.shared.mail.metrics.set_enabled(false);
-            drop(status);
-            self.shared.mail.queue.lock().unwrap().stop = true;
-            (self.shared.mail.wake)();
-            self.notify();
+        if !eligible(&status) || *status == Status::Closing {
+            return false;
         }
+        *status = Status::Closing;
+        self.shared.mail.metrics.set_enabled(false);
+        drop(status);
+        self.shared.mail.queue.lock().unwrap().stop = true;
+        (self.shared.mail.wake)();
+        self.notify();
+        true
     }
     pub fn worker_done(&self) -> bool {
         self.worker

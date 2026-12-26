@@ -461,7 +461,7 @@ impl Studio {
                 }
             }
             Effect::StopServer(id) => {
-                self.terminal.stop_server(id);
+                self.terminal.stop_server(context, id);
                 context.request_repaint();
             }
             Effect::ShowServerConsole(id) => {

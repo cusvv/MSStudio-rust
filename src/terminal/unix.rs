@@ -891,4 +891,93 @@ mod tests {
         );
         fs::remove_dir_all(path).unwrap();
     }
+
+    #[test]
+    fn explicit_second_stop_reaps_hung_child_without_retiring_console() {
+        let path = synthetic_dir();
+        let cwd = open_registered_root(&fs::canonicalize(&path).unwrap()).unwrap();
+        let shared = Shared::new(
+            Size::default(),
+            TerminalPalette::from_rgb(0xffffff, 0, 0x2a4371, 0xffffff),
+            || {},
+        );
+        let (wake, reader) = UnixStream::pair().unwrap();
+        wake.set_nonblocking(true).unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.env_clear().env("PATH", "/usr/bin:/bin").args([
+            "-c",
+            "trap 'printf stuck\\n; echo requested > requested' TERM; trap '' HUP; \
+             echo ready > startup; while :; do sleep 0.05; done",
+        ]);
+        let worker_shared = shared.clone();
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            let code = run_command(
+                &worker_shared,
+                reader,
+                command,
+                cwd,
+                worker_path,
+                true,
+                spawn_pty,
+            )
+            .unwrap();
+            worker_shared.mail.status(Status::Exited(code));
+        });
+        let mut session = Session {
+            shared,
+            signal: Some(wake),
+            worker: Some(worker),
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !path.join("startup").is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.join("startup").is_file());
+        assert!(
+            !session.force_stop(),
+            "принудительное завершение до первого Stop запрещено"
+        );
+        assert!(session.terminate());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !path.join("requested").is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.join("requested").is_file());
+        std::thread::sleep(Duration::from_millis(450));
+        assert_eq!(session.status(), Status::Stopping);
+        assert!(
+            !session.worker_done(),
+            "штатный Stop не должен автоматически убивать процесс"
+        );
+        let frame = session.screen(true).unwrap();
+        assert!(
+            frame
+                .cells
+                .iter()
+                .map(|cell| cell.character)
+                .collect::<String>()
+                .contains("stuck")
+        );
+        assert!(session.force_stop());
+        assert!(!session.force_stop());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.worker_joined());
+        assert!(matches!(session.status(), Status::Exited(_)));
+        let frame = session.screen(true).unwrap();
+        assert!(
+            frame
+                .cells
+                .iter()
+                .map(|cell| cell.character)
+                .collect::<String>()
+                .contains("stuck")
+        );
+        assert!(!session.force_stop());
+        fs::remove_dir_all(path).unwrap();
+    }
 }

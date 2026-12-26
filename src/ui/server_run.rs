@@ -38,7 +38,7 @@ impl Studio {
         let (stop, running, cancel) = match slot {
             RunSlot::Running(id) => (Some(id), true, false),
             RunSlot::Restarting(id) => (Some(id), true, true),
-            RunSlot::Stopping => (None, true, false),
+            RunSlot::Stopping(id) => (Some(id), false, false),
             _ => (None, false, false),
         };
         if right - 3. * width < bounds.left() {
@@ -102,6 +102,8 @@ impl Studio {
             stop.is_some().then_some(self.palette.run_stop),
             self.localization.text(if cancel {
                 Key::ToolbarRerunCancel
+            } else if matches!(slot, RunSlot::Stopping(_)) {
+                Key::TerminalForceStopServer
             } else if stop.is_some() {
                 Key::ToolbarStop
             } else if running {
@@ -139,7 +141,7 @@ impl Studio {
             },
             RunSlot::Restarting(_) => (None, Key::ToolbarRerunPending, Icon::Rerun),
             RunSlot::Starting => (None, Key::ToolbarRunStarting, Icon::Run),
-            RunSlot::Stopping => (None, Key::ToolbarRunStopping, Icon::Rerun),
+            RunSlot::Stopping(_) => (None, Key::ToolbarRunStopping, Icon::Run),
             RunSlot::Unavailable => (None, Key::TerminalSessionLimit, Icon::Run),
             RunSlot::Finishing => (None, Key::TerminalClosing, Icon::Run),
         };

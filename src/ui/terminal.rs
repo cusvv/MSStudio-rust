@@ -46,6 +46,7 @@ pub(super) enum Request {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Close {
     Session(TabId),
+    ForceServer(TabId),
     Window,
 }
 
@@ -480,7 +481,7 @@ impl Pane {
                     // Закрытие живой вкладки сервера предлагает Stop, но
                     // оставляет консоль и вывод до фактического завершения.
                     self.select_tab(ctx, id);
-                    self.stop_server(id);
+                    self.stop_server(ctx, id);
                     return;
                 }
                 if self.sessions.active_id(self.group) == Some(id) {
@@ -488,6 +489,17 @@ impl Pane {
                 }
                 self.sessions.get(id).unwrap().value.session.stop();
                 self.sessions.retire(id);
+            }
+            Close::ForceServer(id) => {
+                // Повторно подтверждённое завершение точной собственной JVM;
+                // предыдущий вывод и вкладка остаются после reap.
+                if let Some(tab) = self
+                    .sessions
+                    .get(id)
+                    .filter(|tab| !tab.retiring && tab.group == SessionGroup::Server)
+                {
+                    tab.value.session.force_stop();
+                }
             }
             Close::Window => {
                 self.release_input(ctx);
@@ -535,6 +547,7 @@ impl Pane {
         let stage = match close {
             Close::Window => id.with("window"),
             Close::Session(tab) => id.with(("session", tab)),
+            Close::ForceServer(tab) => id.with(("force-server", tab)),
         };
         let mut cancel = false;
         let mut accepted = false;
@@ -547,7 +560,7 @@ impl Pane {
                 ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(240., 400.));
                 modal_action::dialog_style(ui);
                 let server_tab = match close {
-                    Close::Session(id) => self
+                    Close::Session(id) | Close::ForceServer(id) => self
                         .sessions
                         .get(id)
                         .filter(|tab| tab.value.server.is_some()),
@@ -555,6 +568,12 @@ impl Pane {
                 };
                 let prompt = match (close, server_tab) {
                     (Close::Window, _) => localization.text(Key::TerminalConfirmWindow).to_owned(),
+                    (Close::ForceServer(_), tab) => {
+                        localization.text(Key::TerminalConfirmForceServer).replace(
+                            "{tab}",
+                            &tab.map_or_else(String::new, |tab| Self::tab_name(localization, tab)),
+                        )
+                    }
                     (_, Some(tab)) => localization
                         .text(Key::TerminalConfirmStopServer)
                         .replace("{tab}", &Self::tab_name(localization, tab)),
@@ -569,6 +588,9 @@ impl Pane {
                 let (title, close_label) = match (close, server_tab.is_some()) {
                     (Close::Window, _) => {
                         (Key::TerminalConfirmWindowTitle, Key::TerminalCloseWindow)
+                    }
+                    (Close::ForceServer(_), _) => {
+                        (Key::TerminalForceStopServer, Key::TerminalForceStopServer)
                     }
                     (_, true) => (Key::TerminalConfirmServerTitle, Key::ToolbarStop),
                     _ => (Key::TerminalConfirmTitle, Key::TerminalClose),
@@ -586,6 +608,11 @@ impl Pane {
                         match close {
                             Close::Window => true,
                             Close::Session(tab) => self.sessions.get(tab).is_some(),
+                            Close::ForceServer(tab) => self.sessions.get(tab).is_some_and(|tab| {
+                                !tab.retiring
+                                    && tab.group == SessionGroup::Server
+                                    && matches!(tab.value.session.status(), Status::Stopping)
+                            }),
                         },
                     );
                 });

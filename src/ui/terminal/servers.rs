@@ -8,7 +8,7 @@ pub(in crate::ui) enum RunSlot {
     Finishing,
     Starting,
     Running(TabId),
-    Stopping,
+    Stopping(TabId),
     Restarting(TabId),
 }
 
@@ -44,7 +44,8 @@ impl Pane {
             Some(tab) => match tab.value.session.status() {
                 Status::Starting => RunSlot::Starting,
                 Status::Running { .. } => RunSlot::Running(tab.id),
-                Status::Stopping | Status::Closing => RunSlot::Stopping,
+                Status::Stopping => RunSlot::Stopping(tab.id),
+                Status::Closing => RunSlot::Finishing,
                 Status::Exited(_) | Status::Failed(_) if tab.value.session.worker_done() => {
                     RunSlot::Previous
                 }
@@ -171,7 +172,7 @@ impl Pane {
             .map(|tab| tab.id)
     }
 
-    pub(in crate::ui) fn stop_server(&mut self, id: TabId) {
+    pub(in crate::ui) fn stop_server(&mut self, ctx: &Context, id: TabId) {
         if self.cancel_restart_of(id) {
             return;
         }
@@ -180,7 +181,13 @@ impl Pane {
             .get(id)
             .filter(|tab| !tab.retiring && tab.group == SessionGroup::Server)
         {
-            tab.value.session.terminate();
+            match tab.value.session.status() {
+                Status::Stopping => self.confirm_close(Close::ForceServer(id), ctx),
+                Status::Running { .. } => {
+                    tab.value.session.terminate();
+                }
+                _ => {}
+            }
         }
     }
 }

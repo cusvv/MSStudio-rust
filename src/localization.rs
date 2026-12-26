@@ -761,6 +761,8 @@ keys! {
     TerminalDirectoryError => "workspace.terminal.directory_error",
     TerminalConfirmStopServer => "workspace.terminal.confirm_stop_server",
     TerminalServerStopping => "workspace.terminal.server_stopping",
+    TerminalForceStopServer => "workspace.terminal.force_stop_server",
+    TerminalConfirmForceServer => "workspace.terminal.confirm_force_server",
     TerminalStopBeforeWindowClose => "workspace.terminal.stop_before_window_close",
     TerminalServerConsoleLost => "workspace.terminal.server_console_lost",
     TerminalJavaError => "workspace.terminal.java_error",
