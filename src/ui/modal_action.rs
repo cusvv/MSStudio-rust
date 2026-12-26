@@ -372,6 +372,10 @@ impl Primary {
     ) -> (Response, bool) {
         let enabled = enabled && ui.is_enabled();
         let response = ui.add_enabled(enabled, button);
+        #[cfg(test)]
+        if default {
+            super::test_support::ui_lab::observe::response(ui, "dialog.primary", &response);
+        }
         let available = enabled
             && !ui.is_sizing_pass()
             && ui.is_visible()

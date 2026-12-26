@@ -124,7 +124,7 @@ impl Studio {
                                         });
                                     } else {
                                         const ROW_HEIGHT: f32 = 24.;
-                                        scroll.show_island_rows(
+                                        let _list = scroll.show_island_rows(
                                             ui,
                                             ROW_HEIGHT,
                                             rows.len(),
@@ -178,14 +178,23 @@ impl Studio {
                                                 );
                                             },
                                         );
+                                        #[cfg(test)]
+                                        crate::ui::test_support::ui_lab::observe::scroll(ui, "materials.list", &_list);
                                     }
                                 }
                             }
                         });
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::scroll(ui, "materials.body", &body);
                 let _ = body;
                 let mut close = false;
                 modal_action::footer(ui, |ui| {
-                    close = primary.secondary_button(ui, t.text(Key::ProjectsClose), true);
+                    let label = t.text(Key::ProjectsClose);
+                    let (_button, activated) =
+                        primary.secondary(ui, label, true, modal_action::dialog_button(label));
+                    #[cfg(test)]
+                    super::test_support::ui_lab::observe::response(ui, "materials.close", &_button);
+                    close = activated;
                 });
                 close
             },

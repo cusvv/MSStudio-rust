@@ -101,6 +101,8 @@ impl Studio {
                 }
                 let (rect, _) = ui.allocate_exact_size(bounds.size(), Sense::hover());
                 ui.set_clip_rect(window.intersect(rect));
+                #[cfg(test)]
+                crate::ui::test_support::ui_lab::observe::region(ui, "workbench.switcher", rect);
                 island(ui, rect, palette);
                 ui.painter().rect_stroke(
                     rect,

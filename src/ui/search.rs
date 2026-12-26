@@ -89,6 +89,8 @@ impl Studio {
                     vec2(width, HEADER + FIELD + body + footer),
                     Sense::hover(),
                 );
+                #[cfg(test)]
+                crate::ui::test_support::ui_lab::observe::region(ui, "workbench.search", bounds);
                 self.paint_search_frame(ui, bounds, footer);
                 self.search_tabs(ui, bounds, model.tab, &mut actions);
                 self.search_field(ui, bounds, input_id, &model, &mut actions);

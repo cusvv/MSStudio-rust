@@ -169,7 +169,16 @@ impl Studio {
                     });
                 let mut close = false;
                 modal_action::footer(ui, |ui| {
-                    close = primary.secondary_button(ui, t.text(Key::ProjectsClose), true);
+                    let label = t.text(Key::ProjectsClose);
+                    let (_response, activated) =
+                        primary.secondary(ui, label, true, modal_action::dialog_button(label));
+                    #[cfg(test)]
+                    crate::ui::test_support::ui_lab::observe::response(
+                        ui,
+                        "dialog.close",
+                        &_response,
+                    );
+                    close = activated;
                 });
                 close
             },
@@ -250,7 +259,16 @@ impl Studio {
                     });
                 let mut close = false;
                 modal_action::footer(ui, |ui| {
-                    close = primary.secondary_button(ui, t.text(Key::ProjectsClose), true);
+                    let label = t.text(Key::ProjectsClose);
+                    let (_response, activated) =
+                        primary.secondary(ui, label, true, modal_action::dialog_button(label));
+                    #[cfg(test)]
+                    crate::ui::test_support::ui_lab::observe::response(
+                        ui,
+                        "dialog.close",
+                        &_response,
+                    );
+                    close = activated;
                 });
                 close
             },
@@ -353,25 +371,40 @@ impl Studio {
                     .replace("{count}", &model.count.to_string());
                 ui.label(body);
                 modal_action::footer(ui, |ui| {
-                    if primary.secondary_button(
+                    let label = localization.text(Key::ProjectImportCancel);
+                    let (_response, activated) =
+                        primary.secondary(ui, label, true, modal_action::dialog_button(label));
+                    #[cfg(test)]
+                    crate::ui::test_support::ui_lab::observe::response(
                         ui,
-                        localization.text(Key::ProjectImportCancel),
-                        true,
-                    ) {
+                        "dialog.import.cancel",
+                        &_response,
+                    );
+                    if activated {
                         action = Some(model.cancel);
                     }
-                    if primary.secondary_button(
+                    let label = localization.text(Key::ProjectImportRename);
+                    let (_response, activated) =
+                        primary.secondary(ui, label, true, modal_action::dialog_button(label));
+                    #[cfg(test)]
+                    crate::ui::test_support::ui_lab::observe::response(
                         ui,
-                        localization.text(Key::ProjectImportRename),
-                        true,
-                    ) {
+                        "dialog.import.rename",
+                        &_response,
+                    );
+                    if activated {
                         action = Some(model.rename);
                     }
-                    if primary.secondary_button(
+                    let label = localization.text(Key::ProjectImportReplace);
+                    let (_response, activated) =
+                        primary.secondary(ui, label, true, modal_action::dialog_button(label));
+                    #[cfg(test)]
+                    crate::ui::test_support::ui_lab::observe::response(
                         ui,
-                        localization.text(Key::ProjectImportReplace),
-                        true,
-                    ) {
+                        "dialog.import.replace",
+                        &_response,
+                    );
+                    if activated {
                         action = Some(model.replace);
                     }
                 });
@@ -636,7 +669,19 @@ impl Studio {
                                 Key::ProjectsClose
                             },
                         );
-                        if primary.secondary_button(ui, close, model.busy.is_none()) {
+                        let (_response, activated) = primary.secondary(
+                            ui,
+                            close,
+                            model.busy.is_none(),
+                            modal_action::dialog_button(close),
+                        );
+                        #[cfg(test)]
+                        super::test_support::ui_lab::observe::response(
+                            ui,
+                            "project.footer.close",
+                            &_response,
+                        );
+                        if activated {
                             actions.push(ProjectAction::Close);
                         }
                         if let Some(dialog) = model.root_dialog {
