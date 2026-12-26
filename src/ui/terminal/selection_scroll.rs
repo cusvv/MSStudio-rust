@@ -197,10 +197,10 @@ mod tests {
     #[test]
     fn gesture_reentry_bounds_tab_and_alternate_stop_timed_wakes() {
         use eframe::egui::{pos2, vec2};
-        use msstudio::terminal::{RGB, Sessions};
+        use msstudio::terminal::{RGB, SessionGroup, Sessions};
         let mut tabs = Sessions::default();
-        let tab = tabs.open(|| ()).unwrap();
-        let other_tab = tabs.open(|| ()).unwrap();
+        let tab = tabs.open(SessionGroup::Shell, || ()).unwrap();
+        let other_tab = tabs.open(SessionGroup::Shell, || ()).unwrap();
         let rect = Rect::from_min_size(pos2(0., 100.), vec2(160., 100.));
         let grid = Grid {
             rect,

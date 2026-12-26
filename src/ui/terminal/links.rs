@@ -191,13 +191,13 @@ mod tests {
     use super::*;
     use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{Context, Id, Modifiers, RawInput, Rect, Sense, pos2, vec2};
-    use msstudio::terminal::{CellView, Flags, Mode, RGB, Sessions};
+    use msstudio::terminal::{CellView, Flags, Mode, RGB, SessionGroup, Sessions};
 
     #[test]
     fn gesture_requires_same_target_owner_and_no_drag() {
         let mut sessions = Sessions::default();
-        let id = sessions.open(|| ()).unwrap();
-        let other = sessions.open(|| ()).unwrap();
+        let id = sessions.open(SessionGroup::Shell, || ()).unwrap();
+        let other = sessions.open(SessionGroup::Shell, || ()).unwrap();
         let grid = Grid {
             rect: Rect::from_min_size(pos2(0., 0.), vec2(100., 20.)),
             cell: vec2(10., 20.),

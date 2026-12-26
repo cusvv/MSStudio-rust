@@ -1,4 +1,4 @@
-//! Terminal-only projection of independent sessions into the IDEA-style header.
+//! Проекция вкладок одной группы в заголовок панели по референсу IDEA.
 use super::{Pane, Request};
 use crate::{
     localization::{Key, Localization},
@@ -12,6 +12,7 @@ use crate::{
 use eframe::egui::{
     Align2, Color32, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
+use msstudio::terminal::SessionGroup;
 
 pub(super) fn draw(
     pane: &Pane,
@@ -27,13 +28,20 @@ pub(super) fn draw(
     if !area.is_positive() {
         return;
     }
-    let count = pane.sessions.tabs().len();
-    // Keep every real tab and its close target in the row at minimum window
-    // width. Wide labels are clipped to their own card, not to the next tab.
-    let width_limit = (area.width() - metrics::TOOLBAR_BUTTON_SIZE).max(0.) / count.max(1) as f32;
+    let group = pane.group();
+    let shell = group == SessionGroup::Shell;
+    let count = pane.sessions.tabs_in(group).count();
+    // Все вкладки этой панели сохраняют собственную область закрытия даже
+    // при минимальной ширине. Место для + нужно только в shell-панели.
+    let add_width = if shell {
+        metrics::TOOLBAR_BUTTON_SIZE
+    } else {
+        0.
+    };
+    let width_limit = (area.width() - add_width).max(0.) / count.max(1) as f32;
     let mut x = area.left();
     let y = (header.center().y - metrics::TAB_HEIGHT * 0.5).floor();
-    for tab in pane.sessions.tabs() {
+    for tab in pane.sessions.tabs_in(group) {
         let label = Pane::tab_name(localization, tab);
         let width = (text_width(ui.painter(), &label, metrics::BODY_SIZE) + 52.)
             .min(width_limit)
@@ -44,7 +52,7 @@ pub(super) fn draw(
         if !card.is_positive() {
             continue;
         }
-        let selected = pane.sessions.active_id() == Some(tab.id);
+        let selected = pane.sessions.active_id(group) == Some(tab.id);
         let close_rect = card.with_min_x((card.right() - 24.).max(card.left()));
         let select_rect = card.with_max_x(close_rect.left());
         let enabled = ui.is_enabled() && !tab.retiring;
@@ -144,12 +152,8 @@ pub(super) fn draw(
         }
     }
 
-    let add = Rect::from_min_size(
-        pos2(x, y),
-        vec2(metrics::TOOLBAR_BUTTON_SIZE, metrics::TAB_HEIGHT),
-    )
-    .intersect(area);
-    if add.is_positive() {
+    let add = Rect::from_min_size(pos2(x, y), vec2(add_width, metrics::TAB_HEIGHT)).intersect(area);
+    if shell && add.is_positive() {
         if pane.sessions.can_open() {
             if IconButton::new(Icon::Plus)
                 .side(16.)
@@ -182,7 +186,7 @@ pub(super) fn draw(
             );
         }
     }
-    let status_rect = area.with_min_x(add.right() + 10.);
+    let status_rect = area.with_min_x((if shell { add.right() } else { x }) + 10.);
     if status_rect.is_positive()
         && let Some(status) = pane.header_status(localization)
     {
