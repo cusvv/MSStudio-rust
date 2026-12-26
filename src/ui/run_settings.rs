@@ -111,6 +111,8 @@ impl Studio {
                                         }
                                     }
                                 }).response;
+                            #[cfg(test)]
+                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.combo", &combo_response);
                             let _ = combo_response;
                             if let JavaRuntime::Local(path) = &model.draft.java {
                                 ui.add(egui::Label::new(crate::presentation::display_native_path(path)).truncate()).on_hover_text(crate::presentation::display_native_path(path));
@@ -141,13 +143,21 @@ impl Studio {
                                     .margin(egui::Margin::symmetric(8, 4))
                                     .min_size(path_rect.size())
                                     .hint_text(t.text(Key::RunSettingsJavaPath)).char_limit(MAX_RUN_ROW_BYTES));
+                            #[cfg(test)]
+                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.path", &response);
                             if response.changed() { actions.push(RunSettingsAction::JavaPath(path.clone())); }
                             let mut add_ui = section(ui, "java-add", add_rect, Layout::left_to_right(Align::Center));
-                            if primary.secondary(&mut add_ui, add, std::path::Path::new(&path).is_absolute(), egui::Button::new(add).min_size(add_rect.size()).truncate()).1 {
+                            let (_add_response, add_clicked) = primary.secondary(&mut add_ui, add, std::path::Path::new(&path).is_absolute(), egui::Button::new(add).min_size(add_rect.size()).truncate());
+                            #[cfg(test)]
+                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.add", &_add_response);
+                            if add_clicked {
                                 actions.push(RunSettingsAction::AddJavaPath);
                             }
                             let mut browse_ui = section(ui, "java-browse", browse_rect, Layout::left_to_right(Align::Center));
-                            if primary.secondary(&mut browse_ui, browse, true, egui::Button::new(browse).min_size(browse_rect.size()).truncate()).1 {
+                            let (_browse_response, browse_clicked) = primary.secondary(&mut browse_ui, browse, true, egui::Button::new(browse).min_size(browse_rect.size()).truncate());
+                            #[cfg(test)]
+                            super::test_support::ui_lab::observe::scroll_response(ui, "run.java.browse", &_browse_response);
+                            if browse_clicked {
                                 actions.push(RunSettingsAction::Browse(t.text(Key::RunSettingsChoosingJava)));
                             }
                         }
@@ -175,6 +185,12 @@ impl Studio {
                             ui.set_width((content_width - 12.).max(100.));
                             draw_contents(ui);
                         });
+                    #[cfg(test)]
+                    super::test_support::ui_lab::observe::scroll(
+                        ui,
+                        "run.scroll.viewport",
+                        &scroll,
+                    );
                     let _ = scroll;
                 } else {
                     draw_contents(ui);
@@ -187,7 +203,15 @@ impl Studio {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let cancel = t.text(Key::RunSettingsCancel);
-                        if primary.secondary(ui, cancel, !saving, run_button(cancel)).1 {
+                        let (_cancel_response, cancel_clicked) =
+                            primary.secondary(ui, cancel, !saving, run_button(cancel));
+                        #[cfg(test)]
+                        super::test_support::ui_lab::observe::response(
+                            ui,
+                            "run.footer.cancel",
+                            &_cancel_response,
+                        );
+                        if cancel_clicked {
                             actions.push(RunSettingsAction::Cancel);
                         }
                         if primary.footer_button(
@@ -260,6 +284,15 @@ impl Studio {
                     &mut enabled,
                     self.localization.text(key),
                 ));
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::scroll_response(
+                    &label,
+                    match kind {
+                        HeapKind::Initial => "run.jvm.initial",
+                        HeapKind::Maximum => "run.jvm.maximum",
+                    },
+                    &checkbox,
+                );
                 if checkbox.changed() {
                     actions.push(RunSettingsAction::ToggleHeap(kind, enabled));
                 }
@@ -370,7 +403,7 @@ impl Studio {
             ArgumentTable::Program => ("program", &model.draft.program, model.selected[1]),
         };
         ui.push_id(id, |ui| {
-            Frame::new()
+            let _frame = Frame::new()
                 .stroke(egui::Stroke::new(1., color(self.palette.outline)))
                 .corner_radius(metrics::CONTROL_RADIUS)
                 .inner_margin(6.)
@@ -478,6 +511,14 @@ impl Studio {
                         actions.push(action);
                     }
                 });
+            #[cfg(test)]
+            if table == ArgumentTable::Program {
+                crate::ui::test_support::ui_lab::observe::scroll_response(
+                    ui,
+                    "run.program.arguments",
+                    &_frame.response,
+                );
+            }
         });
     }
 }

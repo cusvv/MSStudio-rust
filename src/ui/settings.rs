@@ -182,6 +182,8 @@ impl Studio {
             |ui, primary| {
                 let size = settings_size(ui.ctx().content_rect().size());
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                #[cfg(test)]
+                crate::ui::test_support::ui_lab::observe::region(ui, "workbench.settings", rect);
                 let SettingsLayout {
                     header,
                     footer,
@@ -246,6 +248,12 @@ impl Studio {
                         .desired_width(editing.width())
                         .min_size(editing.size())
                         .char_limit(256),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &search_ui,
+                    "settings.search",
+                    &response,
                 );
                 let border = if response.has_focus() {
                     palette.accent
@@ -446,17 +454,21 @@ impl Studio {
                     Layout::left_to_right(Align::Center),
                 );
                 let cancel_label = t.text(Key::SettingsCancel);
-                if primary
-                    .secondary(
-                        &mut cancel_ui,
-                        cancel_label,
-                        true,
-                        egui::Button::new(cancel_label)
-                            .min_size(cancel.size())
-                            .truncate(),
-                    )
-                    .1
-                {
+                let (_cancel_response, cancel_clicked) = primary.secondary(
+                    &mut cancel_ui,
+                    cancel_label,
+                    true,
+                    egui::Button::new(cancel_label)
+                        .min_size(cancel.size())
+                        .truncate(),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &cancel_ui,
+                    "settings.footer.cancel",
+                    &_cancel_response,
+                );
+                if cancel_clicked {
                     actions.push(SettingsAction::Cancel);
                 }
                 let mut apply_ui = section(
@@ -466,17 +478,21 @@ impl Studio {
                     Layout::left_to_right(Align::Center),
                 );
                 let apply_label = t.text(Key::SettingsApply);
-                if primary
-                    .secondary(
-                        &mut apply_ui,
-                        apply_label,
-                        model.dirty,
-                        egui::Button::new(apply_label)
-                            .min_size(apply.size())
-                            .truncate(),
-                    )
-                    .1
-                {
+                let (_apply_response, apply_clicked) = primary.secondary(
+                    &mut apply_ui,
+                    apply_label,
+                    model.dirty,
+                    egui::Button::new(apply_label)
+                        .min_size(apply.size())
+                        .truncate(),
+                );
+                #[cfg(test)]
+                super::test_support::ui_lab::observe::response(
+                    &apply_ui,
+                    "settings.footer.apply",
+                    &_apply_response,
+                );
+                if apply_clicked {
                     actions.push(SettingsAction::Apply);
                 }
             },
