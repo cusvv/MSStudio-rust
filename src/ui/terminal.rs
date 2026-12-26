@@ -831,7 +831,7 @@ impl Pane {
             grid,
             screen,
             nerd.as_ref(),
-            model.active,
+            CaretPaint::for_status(&session.status(), model.active),
             (links_enabled, hovered_link),
             color(palette.editor.link),
         );
@@ -1607,12 +1607,31 @@ fn reduce_input(
 fn rgb(c: RGB) -> Color32 {
     Color32::from_rgb(c.r, c.g, c.b)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaretPaint {
+    Hidden,
+    Inactive,
+    Active,
+}
+
+impl CaretPaint {
+    fn for_status(status: &Status, active: bool) -> Self {
+        if !status.accepts_input() {
+            Self::Hidden
+        } else if active {
+            Self::Active
+        } else {
+            Self::Inactive
+        }
+    }
+}
+
 fn paint_screen(
     painter: &egui::Painter,
     grid: Grid,
     screen: &Screen,
     nerd: Option<&FontId>,
-    active: bool,
+    caret: CaretPaint,
     links: (bool, Option<&msstudio::terminal::TerminalLink>),
     blue: Color32,
 ) {
@@ -1646,7 +1665,14 @@ fn paint_screen(
         }
         index = end;
     }
-    let cursor = screen.cursor;
+    // Снимок завершённого PTY хранит курсор последнего кадра. Не рисуем
+    // его и не инвертируем цвет ячейки, если процесс уже не принимает ввод.
+    let cursor = if caret == CaretPaint::Hidden {
+        None
+    } else {
+        screen.cursor
+    };
+    let active = caret == CaretPaint::Active;
     if let Some(c) = cursor {
         let rect = rect_for(c.row, c.column, 1);
         let color = rgb(c.color);
@@ -1807,6 +1833,107 @@ mod tests {
             modifiers,
         }
     }
+    #[test]
+    fn caret_and_cell_inversion_follow_session_input_lifecycle() {
+        use msstudio::terminal::{CellView, CursorView};
+        use std::{path::PathBuf, sync::Arc};
+
+        let background = RGB { r: 0, g: 0, b: 0 };
+        let foreground = RGB { r: 0, g: 200, b: 0 };
+        let grid = Grid {
+            rect: Rect::from_min_size(pos2(20., 20.), vec2(10., 20.)),
+            cell: vec2(10., 20.),
+            cols: 1,
+            rows: 1,
+        };
+        let screen = Screen {
+            columns: 1,
+            rows: 1,
+            mode: Mode::NONE,
+            scroll_offset: 0,
+            history_size: 0,
+            selection_line: None,
+            background,
+            cursor: Some(CursorView {
+                row: 0,
+                column: 0,
+                shape: Shape::Block,
+                color: RGB {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                },
+            }),
+            cells: vec![CellView {
+                row: 0,
+                column: 0,
+                character: 'X',
+                combining: vec![],
+                foreground,
+                background,
+                flags: Flags::empty(),
+            }],
+            links: vec![],
+        };
+        for (status, visible) in [
+            (Status::Starting, false),
+            (
+                Status::Running {
+                    shell: Arc::from("java"),
+                    directory: Arc::new(PathBuf::from(".")),
+                },
+                true,
+            ),
+            (Status::Stopping, true),
+            (Status::Closing, false),
+            (Status::Exited(Some(143)), false),
+            (Status::Failed(Failure::Worker), false),
+        ] {
+            for active in [false, true] {
+                let output = Context::default().run_headless_ui(egui::RawInput::default(), |ui| {
+                    paint_screen(
+                        ui.painter(),
+                        grid,
+                        &screen,
+                        None,
+                        CaretPaint::for_status(&status, active),
+                        (false, None),
+                        Color32::BLUE,
+                    );
+                });
+                let rect = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(rect) if rect.rect == grid.rect => Some(rect),
+                    _ => None,
+                });
+                assert_eq!(rect.is_some(), visible, "{status:?}, focus={active}");
+                if let Some(rect) = rect {
+                    if active {
+                        assert_eq!(rect.fill, Color32::WHITE);
+                    } else {
+                        assert_eq!(rect.stroke.color, Color32::WHITE);
+                    }
+                }
+                let text = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(text) if text.galley.text() == "X" => Some(text),
+                        _ => None,
+                    })
+                    .expect("вывод PTY остаётся видимым");
+                assert_eq!(
+                    text.fallback_color,
+                    if visible && active {
+                        rgb(background)
+                    } else {
+                        rgb(foreground)
+                    }
+                );
+                assert!(screen.cursor.is_some());
+            }
+        }
+    }
+
     #[test]
     fn empty_or_ended_terminal_shortcut_and_local_selection_keep_owner() {
         let ctx = Context::default();
