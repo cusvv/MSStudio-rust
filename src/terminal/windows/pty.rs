@@ -1,5 +1,5 @@
 //! Native ConPTY: explicit application, no shell expansion or inherited handles.
-use super::super::{Failure, Size};
+use super::super::{Failure, Size, metrics::RawMetrics};
 use libloading::Library;
 use std::{
     ffi::{OsStr, OsString, c_void},
@@ -15,7 +15,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+        Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
         Globalization::{CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal},
         System::{
             Console::{COORD, HPCON},
@@ -25,13 +25,14 @@ use windows_sys::{
                 SetInformationJobObject, TerminateJobObject,
             },
             Pipes::CreatePipe,
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
             Threading::{
                 CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
                 DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-                INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread,
-                STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-                UpdateProcThreadAttribute, WaitForSingleObject,
+                GetProcessTimes, INFINITE, InitializeProcThreadAttributeList,
+                LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+                STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
             },
         },
     },
@@ -247,6 +248,46 @@ pub(super) struct Process {
 impl Process {
     pub(super) fn handle(&self) -> HANDLE {
         raw(&self.handle)
+    }
+    pub(super) fn read_metrics(&self) -> RawMetrics {
+        let (mut created, mut exited, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let ticks = |value: FILETIME| {
+            (u128::from(value.dwHighDateTime) << 32) | u128::from(value.dwLowDateTime)
+        };
+        // SAFETY: дескриптор принадлежит ровно нашему дочернему процессу,
+        // все четыре выходных указателя указывают на локальные FILETIME.
+        let cpu_nanos = if unsafe {
+            GetProcessTimes(
+                self.handle(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        } != 0
+        {
+            (ticks(kernel) + ticks(user)).checked_mul(100)
+        } else {
+            None
+        };
+        let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size,
+            ..Default::default()
+        };
+        // SAFETY: тот же живой дескриптор и структура точного размера.
+        let resident_bytes =
+            (unsafe { K32GetProcessMemoryInfo(self.handle(), &mut counters, size) } != 0)
+                .then_some(counters.WorkingSetSize as u64);
+        RawMetrics {
+            cpu_nanos,
+            resident_bytes,
+        }
     }
     pub(super) fn exit_code(&self) -> Option<i32> {
         if unsafe { WaitForSingleObject(self.handle(), 0) } != WAIT_OBJECT_0 {
