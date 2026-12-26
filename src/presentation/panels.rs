@@ -31,6 +31,7 @@ pub(crate) enum Icon {
     Package,
     Plugin,
     Terminal,
+    Server,
     Problems,
     Panel,
     X,
@@ -148,6 +149,7 @@ pub(crate) struct RailsModel {
     pub plugins: Control,
     pub terminal: Control,
     pub problems: Control,
+    pub server: Control,
 }
 
 pub(crate) struct MenuItem {
@@ -156,7 +158,7 @@ pub(crate) struct MenuItem {
 }
 
 pub(crate) struct MenuModel {
-    pub items: [MenuItem; 7],
+    pub items: [MenuItem; 8],
 }
 
 #[derive(Clone, Copy)]
@@ -600,6 +602,7 @@ pub(crate) struct WorkbenchModel {
     pub notifications: Option<NotificationsModel>,
     pub editor: EditorModel,
     pub terminal: Option<TerminalModel>,
+    pub server: Option<TerminalModel>,
     pub problems: Option<super::ProblemsModel>,
     pub status: StatusModel,
     pub focus: FocusTarget,
@@ -784,6 +787,7 @@ impl WorkbenchModel {
                     PanelId::Terminal,
                     state,
                 ),
+                server: Control::panel(Key::ServerTitle, Icon::Server, PanelId::Server, state),
                 problems: Control::panel(
                     Key::ProblemsTitle,
                     Icon::Problems,
@@ -967,6 +971,21 @@ impl WorkbenchModel {
                     Action::HidePanel(PanelId::Terminal),
                 ),
             }),
+            server: state
+                .panel_visible(PanelId::Server)
+                .then_some(TerminalModel {
+                    title: Key::ServerTitle,
+                    active: state.focus == FocusTarget::Panel(PanelId::Server),
+                    input_owner: state.console_focus()
+                        && state.focus == FocusTarget::Panel(PanelId::Server),
+                    focus_action: Action::FocusPanel(PanelId::Server),
+                    maximize_action: Action::TogglePanelMaximized(PanelId::Server),
+                    hide: Control::new(
+                        Key::ServerHide,
+                        Icon::HideToolWindow,
+                        Action::HidePanel(PanelId::Server),
+                    ),
+                }),
             problems: state
                 .panel_visible(PanelId::Problems)
                 .then(|| state.problems_model(current_file)),
@@ -1099,6 +1118,14 @@ pub(super) fn workbench_menu(state: &Presentation) -> MenuModel {
             },
             MenuItem {
                 control: Control::new(
+                    Key::ServerTitle,
+                    Icon::Server,
+                    Action::ActivatePanel(PanelId::Server),
+                ),
+                shortcut: "",
+            },
+            MenuItem {
+                control: Control::new(
                     Key::ProblemsTitle,
                     Icon::Problems,
                     Action::ActivatePanel(PanelId::Problems),
@@ -1169,6 +1196,7 @@ fn switcher_model(state: &Presentation, selected: SwitchTarget) -> SwitcherModel
             (PanelId::Plugins, Key::PluginsTitle),
             (PanelId::Notifications, Key::NotificationsTitle),
             (PanelId::Problems, Key::ProblemsTitle),
+            (PanelId::Server, Key::ServerTitle),
         ]
         .into_iter()
         .map(|(id, key)| entry(SwitchTarget::Panel(id), SwitcherLabel::Text(key)))

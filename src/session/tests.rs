@@ -97,6 +97,7 @@ fn example(project: &Project) -> SessionState {
             logs: Default::default(),
             plugins: Default::default(),
             problems: Default::default(),
+            server: Default::default(),
             side_sizes_are_widths: true,
             maximized: Some(SessionPanel::Terminal),
             focus: Some(SessionPanel::Details),
@@ -448,4 +449,36 @@ fn old_session_without_problems_restores_terminal_and_default_hidden_problems() 
     assert!(loaded.panels.visible[1]);
     assert!(!loaded.panels.problems.visible);
     assert_eq!(loaded.panels.problems.ratio, 3300);
+}
+
+#[test]
+fn old_session_without_server_and_conflicting_bottom_panels_normalize() {
+    let mut json = serde_json::to_value(PanelState::default()).unwrap();
+    json.as_object_mut().unwrap().remove("server");
+    let mut old: PanelState = serde_json::from_value(json).unwrap();
+    assert_eq!(old.server, BottomPanelState::default());
+    assert!(old.visible[1]);
+    old.problems.visible = true;
+    old.server.visible = true;
+    old.focus = Some(SessionPanel::Server);
+    old.maximized = Some(SessionPanel::Terminal);
+    old.restore = Some(([false, true, false], Some(SessionPanel::Problems)));
+    old.problems.restore_visible = true;
+    old.server.restore_visible = true;
+    old.server.ratio = 4600;
+    assert!(old.retire_file_details());
+    assert!(old.server.visible);
+    assert!(!old.visible[1] && !old.problems.visible);
+    assert_eq!(old.focus, Some(SessionPanel::Server));
+    assert_eq!(old.maximized, None);
+    assert_eq!(
+        old.restore,
+        Some(([false, false, false], Some(SessionPanel::Problems)))
+    );
+    assert!(old.problems.restore_visible && !old.server.restore_visible);
+    let roundtrip: PanelState =
+        serde_json::from_value(serde_json::to_value(&old).unwrap()).unwrap();
+    assert_eq!(old, roundtrip);
+    old.server.ratio = 10_001;
+    assert!(!old.valid_sizes());
 }

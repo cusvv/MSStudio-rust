@@ -10,7 +10,10 @@ use crate::{
     workspace::TreeMovement,
 };
 use eframe::egui::{Context, Key as KeyboardKey, Modifiers, Ui, UiBuilder, ViewportCommand};
-use msstudio::session::{SessionRepository, SessionState, WindowState};
+use msstudio::{
+    session::{SessionRepository, SessionState, WindowState},
+    terminal::SessionGroup,
+};
 use std::time::{Duration, Instant};
 
 mod chrome;
@@ -34,6 +37,7 @@ mod save;
 mod scroll;
 mod search;
 mod selection_scroll;
+mod server_panel;
 mod server_run;
 mod settings;
 mod switcher;
@@ -275,7 +279,7 @@ impl Studio {
                 actions.push(Action::ActivatePanel(PanelId::Project));
             }
 
-            if self.presentation.terminal_focus() {
+            if self.presentation.console_focus() {
                 if input.consume_key(Modifiers::ALT, KeyboardKey::F12) {
                     actions.push(Action::ActivatePanel(PanelId::Terminal));
                 }
@@ -526,21 +530,22 @@ impl Studio {
                 continue;
             }
             let was_visible = self.presentation.terminal_visible();
-            let was_focused = self.presentation.terminal_focus();
+            let was_focused = self.presentation.console_focus();
             let effect = self.presentation.dispatch(action);
             self.apply_effect(context, effect);
             if self.presentation.sync_logs() {
                 context.request_repaint();
             }
             let visible = self.presentation.terminal_visible();
-            let focused = self.presentation.terminal_focus();
+            let focused = self.presentation.console_focus();
             if was_focused && !focused {
                 self.terminal.keyboard(context, false, true);
             }
-            // Only explicit workbench actions can initiate a first session.
-            // Session restore/loading and painting never create a PTY.
+            self.sync_console_group(context);
+            // Только явное открытие обычного Terminal может создать оболочку.
+            // Панель Server не запускает ни Java, ни shell при показе.
             if visible
-                && !self.terminal.has_session()
+                && !self.terminal.has_session(SessionGroup::Shell)
                 && (!was_visible
                     || !was_focused && focused
                     || matches!(
@@ -552,18 +557,33 @@ impl Studio {
                 self.start_terminal(context);
             }
         }
-        self.terminal.visible(self.presentation.terminal_visible());
+        self.sync_console_group(context);
+    }
+
+    fn sync_console_group(&mut self, context: &Context) {
+        let group = if context.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            None
+        } else {
+            self.presentation.console_panel().map(|panel| {
+                if panel == PanelId::Server {
+                    SessionGroup::Server
+                } else {
+                    SessionGroup::Shell
+                }
+            })
+        };
+        self.terminal.show_group(context, group);
     }
 
     fn activate_server_console(&mut self, context: &Context) {
-        let action = if self.presentation.terminal_visible() {
-            Action::FocusPanel(PanelId::Terminal)
+        let action = if self.presentation.console_panel() == Some(PanelId::Server) {
+            Action::FocusPanel(PanelId::Server)
         } else {
-            Action::ActivatePanel(PanelId::Terminal)
+            Action::ActivatePanel(PanelId::Server)
         };
         let effect = self.presentation.dispatch(action);
         self.apply_effect(context, effect);
-        self.terminal.visible(self.presentation.terminal_visible());
+        self.sync_console_group(context);
     }
 
     fn start_terminal(&mut self, context: &Context) -> bool {
@@ -772,18 +792,16 @@ impl Studio {
         {
             self.apply_actions(ui.ctx(), vec![Action::OpenSettings]);
         }
+        self.sync_console_group(ui.ctx());
         let terminal_owner = self.pending_edit_exit.is_none()
             && self.terminal.confirm.is_none()
             && !self.terminal.closing_window
-            && self.presentation.terminal_focus()
+            && self.presentation.console_focus()
+            && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false))
             && !project::drag::captured(ui.ctx());
         if !terminal_owner {
             self.terminal.keyboard(ui.ctx(), false, true);
         }
-        self.terminal.visible(
-            self.presentation.terminal_visible()
-                && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false)),
-        );
         let can_open_search = !terminal_owner
             && self.pending_edit_exit.is_none()
             && self.terminal.confirm.is_none()
@@ -1088,12 +1106,8 @@ impl Studio {
                 )
             })
         }) || actions.iter().any(|a| {
-            !matches!(
-                a,
-                Action::FocusPanel(PanelId::Terminal)
-                    | Action::SetEditorScroll(..)
-                    | Action::SetTreeScroll(..)
-            )
+            !matches!(a, Action::FocusPanel(panel) if Some(*panel) == self.presentation.console_panel())
+                && !matches!(a, Action::SetEditorScroll(..) | Action::SetTreeScroll(..))
         });
         self.terminal.keyboard(
             ui.ctx(),
@@ -1103,27 +1117,24 @@ impl Studio {
         // A tab click can coexist with the pointer batch, but not a competing
         // panel/window action. Keep the owner switch and the following input
         // tied to an explicit, stable tab id.
+        let console = self.presentation.console_panel();
         let terminal_action_safe = actions.iter().all(|a| {
-            matches!(
-                a,
-                Action::FocusPanel(PanelId::Terminal)
-                    | Action::SetEditorScroll(..)
-                    | Action::SetTreeScroll(..)
-            )
+            matches!(a, Action::FocusPanel(panel) if Some(*panel) == console)
+                || matches!(a, Action::SetEditorScroll(..) | Action::SetTreeScroll(..))
         });
         if let Some(request) = self.terminal.take_request()
             && terminal_action_safe
-            && self.presentation.terminal_visible()
+            && let Some(panel) = console
         {
             match request {
-                terminal::Request::NewTab => {
+                terminal::Request::NewTab if panel == PanelId::Terminal => {
                     if self.start_terminal(ui.ctx()) {
                         actions.push(Action::FocusPanel(PanelId::Terminal));
                     }
                 }
                 terminal::Request::Select(id) => {
                     if self.terminal.select_tab(ui.ctx(), id) {
-                        actions.push(Action::FocusPanel(PanelId::Terminal));
+                        actions.push(Action::FocusPanel(panel));
                     }
                 }
                 terminal::Request::Close(id) => self.terminal.request_close(id, ui.ctx()),
@@ -1248,6 +1259,9 @@ impl Studio {
         if let (Some(rect), Some(panel)) = (layout.terminal, &model.terminal) {
             self.console(ui, rect, panel, actions);
         }
+        if let (Some(rect), Some(panel)) = (layout.server, &model.server) {
+            self.server_panel(ui, rect, panel, actions);
+        }
         // Если ещё предстоит применить текстовую правку, модель содержит
         // прежнюю версию. Простое движение каретки/выделение не делает
         // анализ устаревшим; незавершённый IME-ввод не валидирован.
@@ -1312,11 +1326,13 @@ impl eframe::App for Studio {
             state.notify_error(NotificationSource::Terminal, key)
         }) {
             terminal::Poll::None => {}
-            terminal::Poll::Hide => {
-                let effect = self
-                    .presentation
-                    .dispatch(Action::HidePanel(PanelId::Terminal));
-                self.apply_effect(context, effect);
+            terminal::Poll::Hide { shell, server } => {
+                for (hide, panel) in [(shell, PanelId::Terminal), (server, PanelId::Server)] {
+                    if hide {
+                        let effect = self.presentation.dispatch(Action::HidePanel(panel));
+                        self.apply_effect(context, effect);
+                    }
+                }
             }
             terminal::Poll::CloseWindow => {
                 let action = Action::Window(crate::presentation::WindowAction::Close);
@@ -1326,10 +1342,7 @@ impl eframe::App for Studio {
                 }
             }
         }
-        self.terminal.visible(
-            self.presentation.terminal_visible()
-                && !context.input(|i| i.viewport().minimized.unwrap_or(false)),
-        );
+        self.sync_console_group(context);
         let native_drop = context.input(|input| {
             (!input.raw.hovered_files.is_empty() || !input.raw.dropped_files.is_empty())
                 .then(|| input.pointer.latest_pos())
@@ -2176,15 +2189,17 @@ mod tests {
     }
 
     #[test]
-    fn opening_server_console_twice_does_not_hide_the_terminal() {
+    fn opening_server_console_twice_keeps_the_server_panel_without_starting_shell() {
         let context = Context::default();
         let mut studio = Studio::demo(&context, Localization::russian(), false, false, false);
         for _ in 0..2 {
             studio.activate_server_console(&context);
-            assert!(studio.presentation.terminal_visible());
-            assert!(studio.presentation.terminal_focus());
+            assert_eq!(studio.presentation.console_panel(), Some(PanelId::Server));
+            assert!(studio.presentation.console_focus());
+            assert!(!studio.presentation.terminal_visible());
             assert!(
-                !studio.terminal.has_session(),
+                !studio.terminal.has_session(SessionGroup::Shell)
+                    && !studio.terminal.has_session(SessionGroup::Server),
                 "focus alone must not start a child"
             );
         }
