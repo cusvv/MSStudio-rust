@@ -24,6 +24,17 @@ pub(super) struct PendingExit {
 }
 
 impl Studio {
+    #[cfg(test)]
+    pub(in crate::ui) fn ui_lab_pending_exit(&mut self, context: &Context, timeout: bool) {
+        self.begin_edit_exit(
+            context,
+            EditExit::Action(Action::Window(WindowAction::Close)),
+            Vec::new(),
+        );
+        if timeout {
+            self.pending_edit_exit.as_mut().unwrap().deadline = Instant::now();
+        }
+    }
     pub(super) fn guard_action(&mut self, context: &Context, action: Action) -> bool {
         if action == Action::Window(WindowAction::Close) {
             self.terminal.cancel_restart();
@@ -308,7 +319,16 @@ impl Studio {
                     Key::EditorFlushPending
                 }));
                 modal_action::footer(ui, |ui| {
-                    cancel = primary.secondary_button(ui, t.text(Key::EditorFlushCancel), true);
+                    let label = t.text(Key::EditorFlushCancel);
+                    let (_response, activated) =
+                        primary.secondary(ui, label, true, modal_action::dialog_button(label));
+                    #[cfg(test)]
+                    crate::ui::test_support::ui_lab::observe::response(
+                        ui,
+                        "dialog.save.cancel",
+                        &_response,
+                    );
+                    cancel = activated;
                     if failure {
                         retry = if stage.is_some() {
                             primary.footer_button(ui, t.text(Key::EditorRetry), true)

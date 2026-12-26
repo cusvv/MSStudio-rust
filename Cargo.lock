@@ -1880,6 +1880,7 @@ dependencies = [
  "libloading",
  "notify",
  "opener",
+ "pollster",
  "raw-window-handle",
  "regex",
  "rfd",

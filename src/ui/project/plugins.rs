@@ -112,6 +112,8 @@ impl Studio {
         panel: &PluginsModel,
         actions: &mut Vec<Action>,
     ) {
+        #[cfg(test)]
+        crate::ui::test_support::ui_lab::observe::region(ui, "workbench.plugins", rect);
         let header = rect.with_max_y(rect.top() + metrics::PANE_HEADER_HEIGHT);
         let title = self.localization.text(Key::PluginsTitle);
         text(

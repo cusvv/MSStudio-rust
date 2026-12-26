@@ -575,6 +575,8 @@ impl Studio {
         editor_active: bool,
         actions: &mut Vec<Action>,
     ) -> Option<Result<EditorBatch, crate::localization::Key>> {
+        #[cfg(test)]
+        crate::ui::test_support::ui_lab::observe::region(ui, "workbench.document", rect);
         let palette = self.palette;
         // Workspace возвращает визуальную координату каретки, а не
         // конец структурного выделения. Не сканируем строку повторно.
