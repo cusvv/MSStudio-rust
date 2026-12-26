@@ -210,6 +210,7 @@ pub(crate) enum Action {
     TogglePanelMaximized(PanelId),
     /// Боковая ширина — логические единицы, нижняя высота — базисные пункты.
     ResizePanel(PanelId, u16),
+    ResizeServerConsole(u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
     NavigateStickyScope(FileId, u64, u64, msstudio::editor_engine::Revision, usize),
@@ -348,6 +349,7 @@ pub(crate) struct Presentation {
     plugin_selection: Option<plugins::PluginTarget>,
     build_live: build_live::BuildLive,
     sizes: PanelSizes,
+    server_console_ratio: msstudio::session::ServerConsoleRatio,
     maximized_panel: Option<PanelId>,
     show_menu: bool,
     switcher: Option<SwitchTarget>,
@@ -393,6 +395,7 @@ impl Presentation {
             plugin_selection: None,
             build_live: build_live::BuildLive::default(),
             sizes: PanelSizes::default(),
+            server_console_ratio: msstudio::session::ServerConsoleRatio::default(),
             maximized_panel: None,
             show_menu: false,
             switcher: None,
@@ -1018,6 +1021,18 @@ third: value
                     true
                 } else {
                     changed
+                }
+            }
+            Action::ResizeServerConsole(value) => {
+                if self.panel_visible(PanelId::Server)
+                    && let Some(ratio) =
+                        msstudio::session::ServerConsoleRatio::from_basis_points(value)
+                    && ratio != self.server_console_ratio
+                {
+                    self.server_console_ratio = ratio;
+                    true
+                } else {
+                    false
                 }
             }
             Action::FocusEditor => self.set_focus(FocusTarget::Editor),

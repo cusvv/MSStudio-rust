@@ -5543,6 +5543,61 @@ mod tests {
     }
 
     #[test]
+    fn server_console_ratio_is_global_through_real_project_switch_and_restart() {
+        use crate::presentation::PanelId;
+        use msstudio::session::{SessionRepository, WindowState};
+        let sandbox = Sandbox::new();
+        let repo = ProjectRepository::new(sandbox.0.join("metadata"));
+        let first = repo.create("first").unwrap().id();
+        let second = repo.create("second").unwrap().id();
+        for (id, name) in [(first, "first"), (second, "second")] {
+            let root = sandbox.0.join(name);
+            fs::create_dir(&root).unwrap();
+            repo.add_root(&id, name, &root).unwrap();
+        }
+        let mut state = Presentation::new(Localization::russian());
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(first));
+        state.dispatch(Action::ActivatePanel(PanelId::Server));
+        let revision = state.session_revision();
+        assert_eq!(
+            state.dispatch(Action::ResizeServerConsole(7350)),
+            Effect::Changed
+        );
+        assert_ne!(state.session_revision(), revision);
+        assert_eq!(
+            state.dispatch(Action::ResizeServerConsole(999)),
+            Effect::None
+        );
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(second));
+        assert_eq!(state.model().server_console_ratio.basis_points(), 7350);
+        if state.model().server.is_none() {
+            state.dispatch(Action::ActivatePanel(PanelId::Server));
+        }
+        assert_eq!(
+            state.dispatch(Action::ResizeServerConsole(5900)),
+            Effect::Changed
+        );
+        action(&mut state, &repo, Action::ManageProjects);
+        project_action(&mut state, &repo, ProjectAction::Open(first));
+        assert_eq!(state.model().server_console_ratio.basis_points(), 5900);
+        state.dispatch(Action::HidePanel(PanelId::Server));
+        assert_eq!(
+            state.dispatch(Action::ResizeServerConsole(8000)),
+            Effect::None
+        );
+        let repository = SessionRepository::new(sandbox.0.join("session"));
+        repository
+            .save(&state.session_snapshot(WindowState::default()))
+            .unwrap();
+        let mut restarted = Presentation::new(Localization::russian());
+        let effect = restarted.load_session(repository.load().unwrap());
+        complete(&mut restarted, &repo, effect);
+        assert_eq!(restarted.model().server_console_ratio.basis_points(), 5900);
+    }
+
+    #[test]
     fn collapsed_parent_remembers_hidden_descendants_through_root_switch_and_restart() {
         use crate::workspace::TreeMovement;
         use msstudio::session::{SessionRepository, WindowState};

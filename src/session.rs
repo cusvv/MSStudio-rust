@@ -24,6 +24,36 @@ pub const MAX_SIDE_WIDTH: u16 = 32_768;
 const MAX_PATH_BYTES: usize = 16 * 1024;
 const MAX_STATE_BYTES: usize = 1024 * 1024;
 
+/// Глобальная доля консоли внутри панели сервера в базисных пунктах.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ServerConsoleRatio(u16);
+
+impl ServerConsoleRatio {
+    pub const MIN: u16 = 1000;
+    pub const MAX: u16 = 9000;
+
+    pub fn from_basis_points(value: u16) -> Option<Self> {
+        (Self::MIN..=Self::MAX)
+            .contains(&value)
+            .then_some(Self(value))
+    }
+
+    pub const fn basis_points(self) -> u16 {
+        self.0
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for ServerConsoleRatio {
+    fn default() -> Self {
+        Self(6500)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionState {
@@ -32,6 +62,8 @@ pub struct SessionState {
         skip_serializing_if = "crate::appearance::AppearanceSettings::is_default"
     )]
     pub appearance: crate::appearance::AppearanceSettings,
+    #[serde(default, skip_serializing_if = "ServerConsoleRatio::is_default")]
+    pub server_console_ratio: ServerConsoleRatio,
     pub last_project: Option<ProjectId>,
     pub projects: Vec<ProjectSessionState>,
     pub panels: PanelState,
@@ -247,6 +279,8 @@ impl SessionState {
         }
         if self.last_project.is_some_and(|id| !id.valid())
             || !self.panels.valid_sizes()
+            || ServerConsoleRatio::from_basis_points(self.server_console_ratio.basis_points())
+                .is_none()
             || !coordinates_in_range(self.window.inner_size, 1.0, 32_768.0)
             || self
                 .window

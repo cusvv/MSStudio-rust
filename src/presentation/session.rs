@@ -42,6 +42,7 @@ impl Action {
                 | Self::ToggleAllPanels
                 | Self::TogglePanelMaximized(_)
                 | Self::ResizePanel(_, _)
+                | Self::ResizeServerConsole(_)
                 | Self::FocusEditor
                 | Self::SetCaret(_, _, _)
                 | Self::NavigateStickyScope(..)
@@ -245,6 +246,7 @@ impl Presentation {
             self.session_changed();
         }
         self.settings.current = state.appearance;
+        self.server_console_ratio = state.server_console_ratio;
         self.session.projects = state.projects;
         self.session.last_project = state.last_project;
         self.apply_panel_session(&state.panels);
@@ -275,6 +277,7 @@ impl Presentation {
         self.remember_workspace_session();
         SessionState {
             appearance: self.settings.current,
+            server_console_ratio: self.server_console_ratio,
             last_project: self.session.last_project,
             projects: self.session.projects.clone(),
             panels: self.panel_session(),

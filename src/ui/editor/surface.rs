@@ -242,6 +242,7 @@ pub(in crate::ui) fn loses_input_owner(
         | Action::PageLog(..)
         | Action::StopServer(_)
         | Action::ResizePanel(..)
+        | Action::ResizeServerConsole(_)
         | Action::FocusEditor
         | Action::SetTreeScroll(..)
         | Action::SetEditorScroll(..)

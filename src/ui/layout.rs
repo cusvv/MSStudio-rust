@@ -1,4 +1,4 @@
-use eframe::egui::{CursorIcon, PointerButton, Rect, Sense, Ui, Vec2, pos2, vec2};
+use eframe::egui::{CursorIcon, Id, PointerButton, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 use msstudio::session::MAX_SIDE_WIDTH;
 
 use crate::{
@@ -74,23 +74,8 @@ impl PanelDivider {
                 .flatten();
         }
 
-        // Для боковых панелей округляем полное перемещение от начала
-        // захвата, а не каждое дробное смещение мыши на HiDPI.
-        let start_id = id.with("side-width-at-start");
-        if response.drag_started_by(PointerButton::Primary) {
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(start_id, self.current_size));
-            return None;
-        }
-        if response.drag_stopped_by(PointerButton::Primary) {
-            ui.ctx().data_mut(|data| data.remove::<f32>(start_id));
-            return None;
-        }
-        if !response.dragged_by(PointerButton::Primary) || response.drag_delta().x == 0. {
-            return None;
-        }
-        let start = ui.ctx().data(|data| data.get_temp::<f32>(start_id))?;
-        self.action(start, response.total_drag_delta()?)
+        horizontal_drag(ui, id, &response, self.current_size, self.total_size)
+            .and_then(|(start, delta)| self.action(start, delta))
     }
 
     fn action(self, start: f32, delta: Vec2) -> Option<Action> {
@@ -120,6 +105,54 @@ impl PanelDivider {
         }
         Some(Action::ResizePanel(self.panel, width))
     }
+}
+
+#[derive(Clone, Copy)]
+struct HorizontalDragOrigin {
+    size: f32,
+    extent: f32,
+}
+
+/// Оба горизонтальных разделителя используют полное перемещение от начала
+/// захвата; промежуточное округление и изменение размера окна не портят
+/// предпочтительную ширину/долю.
+pub(super) fn horizontal_drag(
+    ui: &Ui,
+    id: Id,
+    response: &Response,
+    current_size: f32,
+    extent: f32,
+) -> Option<(f32, Vec2)> {
+    let start_id = id.with("horizontal-drag-origin");
+    if response.drag_started_by(PointerButton::Primary) {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                start_id,
+                HorizontalDragOrigin {
+                    size: current_size,
+                    extent,
+                },
+            )
+        });
+        return None;
+    }
+    if response.drag_stopped_by(PointerButton::Primary) {
+        ui.ctx()
+            .data_mut(|data| data.remove::<HorizontalDragOrigin>(start_id));
+        return None;
+    }
+    if !response.dragged_by(PointerButton::Primary) || response.drag_delta().x == 0. {
+        return None;
+    }
+    let start = ui
+        .ctx()
+        .data(|data| data.get_temp::<HorizontalDragOrigin>(start_id))?;
+    if (start.extent - extent).abs() > f32::EPSILON {
+        ui.ctx()
+            .data_mut(|data| data.remove::<HorizontalDragOrigin>(start_id));
+        return None;
+    }
+    Some((start.size, response.total_drag_delta()?))
 }
 
 impl WorkbenchLayout {

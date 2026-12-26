@@ -1260,7 +1260,7 @@ impl Studio {
             self.console(ui, rect, panel, actions);
         }
         if let (Some(rect), Some(panel)) = (layout.server, &model.server) {
-            self.server_panel(ui, rect, panel, actions);
+            self.server_panel(ui, rect, panel, model.server_console_ratio, actions);
         }
         // Если ещё предстоит применить текстовую правку, модель содержит
         // прежнюю версию. Простое движение каретки/выделение не делает

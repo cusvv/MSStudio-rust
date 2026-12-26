@@ -607,6 +607,7 @@ pub(crate) struct WorkbenchModel {
     pub status: StatusModel,
     pub focus: FocusTarget,
     pub sizes: PanelSizes,
+    pub server_console_ratio: msstudio::session::ServerConsoleRatio,
     pub maximized_panel: Option<PanelId>,
     pub switcher: Option<SwitcherModel>,
 }
@@ -1053,6 +1054,7 @@ impl WorkbenchModel {
             },
             focus: state.focus,
             sizes: state.sizes,
+            server_console_ratio: state.server_console_ratio,
             maximized_panel: state.maximized_panel,
             switcher: state
                 .switcher
