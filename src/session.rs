@@ -24,6 +24,36 @@ pub const MAX_SIDE_WIDTH: u16 = 32_768;
 const MAX_PATH_BYTES: usize = 16 * 1024;
 const MAX_STATE_BYTES: usize = 1024 * 1024;
 
+/// Глобальная доля консоли внутри панели сервера в базисных пунктах.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ServerConsoleRatio(u16);
+
+impl ServerConsoleRatio {
+    pub const MIN: u16 = 1000;
+    pub const MAX: u16 = 9000;
+
+    pub fn from_basis_points(value: u16) -> Option<Self> {
+        (Self::MIN..=Self::MAX)
+            .contains(&value)
+            .then_some(Self(value))
+    }
+
+    pub const fn basis_points(self) -> u16 {
+        self.0
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for ServerConsoleRatio {
+    fn default() -> Self {
+        Self(6500)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionState {
@@ -32,6 +62,8 @@ pub struct SessionState {
         skip_serializing_if = "crate::appearance::AppearanceSettings::is_default"
     )]
     pub appearance: crate::appearance::AppearanceSettings,
+    #[serde(default, skip_serializing_if = "ServerConsoleRatio::is_default")]
+    pub server_console_ratio: ServerConsoleRatio,
     pub last_project: Option<ProjectId>,
     pub projects: Vec<ProjectSessionState>,
     pub panels: PanelState,
@@ -102,6 +134,7 @@ pub enum SessionPanel {
     Logs,
     Plugins,
     Problems,
+    Server,
     // Только чтение прежнего формата session.json v1. Не runtime-панель.
     Details,
 }
@@ -121,7 +154,9 @@ pub struct PanelState {
     #[serde(default)]
     pub plugins: SidePanelState,
     #[serde(default)]
-    pub problems: ProblemsPanelState,
+    pub problems: BottomPanelState,
+    #[serde(default)]
+    pub server: BottomPanelState,
     #[serde(default)]
     pub side_sizes_are_widths: bool,
     pub maximized: Option<SessionPanel>,
@@ -151,14 +186,14 @@ impl Default for SidePanelState {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProblemsPanelState {
+pub struct BottomPanelState {
     pub visible: bool,
     /// Доля высоты в базисных пунктах, независимо от терминала.
     pub ratio: u16,
     pub restore_visible: bool,
 }
 
-impl Default for ProblemsPanelState {
+impl Default for BottomPanelState {
     fn default() -> Self {
         Self {
             visible: false,
@@ -177,7 +212,8 @@ impl Default for PanelState {
             details_size: DEFAULT_SIDE_WIDTH,
             logs: SidePanelState::default(),
             plugins: SidePanelState::default(),
-            problems: ProblemsPanelState::default(),
+            problems: BottomPanelState::default(),
+            server: BottomPanelState::default(),
             side_sizes_are_widths: true,
             maximized: None,
             focus: None,
@@ -243,6 +279,8 @@ impl SessionState {
         }
         if self.last_project.is_some_and(|id| !id.valid())
             || !self.panels.valid_sizes()
+            || ServerConsoleRatio::from_basis_points(self.server_console_ratio.basis_points())
+                .is_none()
             || !coordinates_in_range(self.window.inner_size, 1.0, 32_768.0)
             || self
                 .window
@@ -328,21 +366,80 @@ impl PanelState {
         if self.maximized == Some(SessionPanel::Details) {
             self.maximized = None;
         }
+        // Старый формат хранит Terminal в массиве отдельно от Problems и Server.
+        // Нормализуем конфликтующий снимок, сохраняя известного владельца фокуса.
+        let choose_bottom = |terminal, problems, server, preferred: Option<SessionPanel>| {
+            let visible = |p| match p {
+                SessionPanel::Terminal => terminal,
+                SessionPanel::Problems => problems,
+                SessionPanel::Server => server,
+                _ => false,
+            };
+            preferred.filter(|&p| visible(p)).or_else(|| {
+                [
+                    SessionPanel::Server,
+                    SessionPanel::Problems,
+                    SessionPanel::Terminal,
+                ]
+                .into_iter()
+                .find(|&p| visible(p))
+            })
+        };
+        let bottom = choose_bottom(
+            self.visible[1],
+            self.problems.visible,
+            self.server.visible,
+            self.focus
+                .filter(|p| {
+                    matches!(
+                        p,
+                        SessionPanel::Terminal | SessionPanel::Problems | SessionPanel::Server
+                    )
+                })
+                .or(self.maximized),
+        );
+        self.visible[1] = bottom == Some(SessionPanel::Terminal);
+        self.problems.visible = bottom == Some(SessionPanel::Problems);
+        self.server.visible = bottom == Some(SessionPanel::Server);
+        let is_bottom = |p| {
+            matches!(
+                p,
+                SessionPanel::Terminal | SessionPanel::Problems | SessionPanel::Server
+            )
+        };
+        self.focus = self.focus.filter(|&p| !is_bottom(p) || bottom == Some(p));
+        self.maximized = self
+            .maximized
+            .filter(|&p| !is_bottom(p) || bottom == Some(p));
         self.restore = self.restore.and_then(|(mut visible, maximized)| {
             visible[2] = false;
+            let bottom = choose_bottom(
+                visible[1],
+                self.problems.restore_visible,
+                self.server.restore_visible,
+                maximized,
+            );
+            visible[1] = bottom == Some(SessionPanel::Terminal);
+            self.problems.restore_visible = bottom == Some(SessionPanel::Problems);
+            self.server.restore_visible = bottom == Some(SessionPanel::Server);
             (visible[..2].iter().any(|&v| v)
                 || self.logs.restore_visible
                 || self.plugins.restore_visible
-                || self.problems.restore_visible)
+                || self.problems.restore_visible
+                || self.server.restore_visible)
                 .then_some((
                     visible,
-                    maximized.filter(|&panel| panel != SessionPanel::Details),
+                    maximized.filter(|&panel| {
+                        panel != SessionPanel::Details
+                            && (!is_bottom(panel) || bottom == Some(panel))
+                    }),
                 ))
         });
         if self.restore.is_none() {
             self.logs.restore_visible = false;
             self.plugins.restore_visible = false;
             self.problems.restore_visible = false;
+            self.server.restore_visible = false;
         }
         *self != before
     }
@@ -374,6 +471,7 @@ impl PanelState {
             && self.plugins.width <= MAX_SIDE_WIDTH
             && self.terminal_size <= 10_000
             && self.problems.ratio <= 10_000
+            && self.server.ratio <= 10_000
     }
 }
 

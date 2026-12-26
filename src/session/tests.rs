@@ -54,6 +54,7 @@ fn example(project: &Project) -> SessionState {
     let other = ProjectFileId::new(server, "plugins/Plugin/config.yml".into());
     SessionState {
         appearance: crate::appearance::AppearanceSettings::default(),
+        server_console_ratio: ServerConsoleRatio::default(),
         last_project: Some(project.id()),
         projects: vec![ProjectSessionState {
             project_id: project.id(),
@@ -97,6 +98,7 @@ fn example(project: &Project) -> SessionState {
             logs: Default::default(),
             plugins: Default::default(),
             problems: Default::default(),
+            server: Default::default(),
             side_sizes_are_widths: true,
             maximized: Some(SessionPanel::Terminal),
             focus: Some(SessionPanel::Details),
@@ -134,6 +136,37 @@ fn roundtrip_preserves_session_and_not_file_contents_or_catalog() {
     assert_eq!(fs::read(catalog).unwrap(), catalog_before);
     assert_eq!(area.project_repo().open(&project.id()).unwrap(), project);
     assert_eq!(fs::read_dir(area.0.join("server")).unwrap().count(), 1);
+}
+
+#[test]
+fn global_console_ratio_defaults_old_files_and_rejects_invalid_values() {
+    let area = TestArea::new();
+    let mut state = example(&area.project());
+    let repo = area.repo();
+    let path = repo.storage_path().join("session.json");
+    repo.save(&state).unwrap();
+    let old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(old["state"].get("server_console_ratio").is_none());
+    assert_eq!(
+        repo.load().unwrap().server_console_ratio.basis_points(),
+        6500
+    );
+    state.server_console_ratio = ServerConsoleRatio::from_basis_points(7450).unwrap();
+    repo.save(&state).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["state"]["server_console_ratio"], 7450);
+    assert!(
+        json["state"]["projects"][0]["panels"]
+            .get("server_console_ratio")
+            .is_none()
+    );
+    assert_eq!(area.repo().load().unwrap(), state);
+    for invalid in [999, 9001] {
+        assert!(ServerConsoleRatio::from_basis_points(invalid).is_none());
+        json["state"]["server_console_ratio"] = serde_json::json!(invalid);
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(repo.load(), Err(SessionError::InvalidState));
+    }
 }
 
 #[test]
@@ -448,4 +481,36 @@ fn old_session_without_problems_restores_terminal_and_default_hidden_problems() 
     assert!(loaded.panels.visible[1]);
     assert!(!loaded.panels.problems.visible);
     assert_eq!(loaded.panels.problems.ratio, 3300);
+}
+
+#[test]
+fn old_session_without_server_and_conflicting_bottom_panels_normalize() {
+    let mut json = serde_json::to_value(PanelState::default()).unwrap();
+    json.as_object_mut().unwrap().remove("server");
+    let mut old: PanelState = serde_json::from_value(json).unwrap();
+    assert_eq!(old.server, BottomPanelState::default());
+    assert!(old.visible[1]);
+    old.problems.visible = true;
+    old.server.visible = true;
+    old.focus = Some(SessionPanel::Server);
+    old.maximized = Some(SessionPanel::Terminal);
+    old.restore = Some(([false, true, false], Some(SessionPanel::Problems)));
+    old.problems.restore_visible = true;
+    old.server.restore_visible = true;
+    old.server.ratio = 4600;
+    assert!(old.retire_file_details());
+    assert!(old.server.visible);
+    assert!(!old.visible[1] && !old.problems.visible);
+    assert_eq!(old.focus, Some(SessionPanel::Server));
+    assert_eq!(old.maximized, None);
+    assert_eq!(
+        old.restore,
+        Some(([false, false, false], Some(SessionPanel::Problems)))
+    );
+    assert!(old.problems.restore_visible && !old.server.restore_visible);
+    let roundtrip: PanelState =
+        serde_json::from_value(serde_json::to_value(&old).unwrap()).unwrap();
+    assert_eq!(old, roundtrip);
+    old.server.ratio = 10_001;
+    assert!(!old.valid_sizes());
 }

@@ -42,6 +42,7 @@ impl Action {
                 | Self::ToggleAllPanels
                 | Self::TogglePanelMaximized(_)
                 | Self::ResizePanel(_, _)
+                | Self::ResizeServerConsole(_)
                 | Self::FocusEditor
                 | Self::SetCaret(_, _, _)
                 | Self::NavigateStickyScope(..)
@@ -103,12 +104,19 @@ impl Presentation {
                 width: self.sizes.plugins_width,
                 restore_visible: self.restore_panels.is_some_and(|(visible, _)| visible[3]),
             },
-            problems: msstudio::session::ProblemsPanelState {
+            problems: msstudio::session::BottomPanelState {
                 visible: self.panel_visible(PanelId::Problems),
                 ratio: self.sizes.problems_ratio,
                 restore_visible: self
                     .restore_panels
                     .is_some_and(|(visible, _)| visible[PanelId::Problems.index()]),
+            },
+            server: msstudio::session::BottomPanelState {
+                visible: self.panel_visible(PanelId::Server),
+                ratio: self.sizes.server_ratio,
+                restore_visible: self
+                    .restore_panels
+                    .is_some_and(|(visible, _)| visible[PanelId::Server.index()]),
             },
             side_sizes_are_widths: true,
             maximized: self.maximized_panel.and_then(to_saved_panel),
@@ -132,11 +140,12 @@ impl Presentation {
         }
         self.visible = [
             state.visible[0] && !state.plugins.visible,
-            state.visible[1] && !state.problems.visible,
+            state.visible[1] && !state.problems.visible && !state.server.visible,
             state.logs.visible,
             state.plugins.visible,
             false,
-            state.problems.visible,
+            state.problems.visible && !state.server.visible,
+            state.server.visible,
         ];
         self.sizes = PanelSizes {
             notifications_width: self.sizes.notifications_width,
@@ -146,6 +155,7 @@ impl Presentation {
         self.sizes.resize(PanelId::Plugins, state.plugins.width);
         self.sizes.resize(PanelId::Terminal, state.terminal_size);
         self.sizes.resize(PanelId::Problems, state.problems.ratio);
+        self.sizes.resize(PanelId::Server, state.server.ratio);
         self.sizes.resize(PanelId::Logs, state.logs.width);
         self.maximized_panel = state
             .maximized
@@ -163,11 +173,12 @@ impl Presentation {
         self.restore_panels = state.restore.and_then(|(visible, maximized)| {
             let visible = [
                 visible[0] && !state.plugins.restore_visible,
-                visible[1] && !state.problems.restore_visible,
+                visible[1] && !state.problems.restore_visible && !state.server.restore_visible,
                 state.logs.restore_visible,
                 state.plugins.restore_visible,
                 false,
-                state.problems.restore_visible,
+                state.problems.restore_visible && !state.server.restore_visible,
+                state.server.restore_visible,
             ];
             visible.iter().any(|&v| v).then_some((
                 visible,
@@ -235,6 +246,7 @@ impl Presentation {
             self.session_changed();
         }
         self.settings.current = state.appearance;
+        self.server_console_ratio = state.server_console_ratio;
         self.session.projects = state.projects;
         self.session.last_project = state.last_project;
         self.apply_panel_session(&state.panels);
@@ -265,6 +277,7 @@ impl Presentation {
         self.remember_workspace_session();
         SessionState {
             appearance: self.settings.current,
+            server_console_ratio: self.server_console_ratio,
             last_project: self.session.last_project,
             projects: self.session.projects.clone(),
             panels: self.panel_session(),
@@ -300,6 +313,7 @@ fn to_saved_panel(panel: PanelId) -> Option<SessionPanel> {
         PanelId::Logs => SessionPanel::Logs,
         PanelId::Plugins => SessionPanel::Plugins,
         PanelId::Problems => SessionPanel::Problems,
+        PanelId::Server => SessionPanel::Server,
         PanelId::Notifications => return None,
     })
 }
@@ -310,6 +324,7 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
         SessionPanel::Logs => Some(PanelId::Logs),
         SessionPanel::Plugins => Some(PanelId::Plugins),
         SessionPanel::Problems => Some(PanelId::Problems),
+        SessionPanel::Server => Some(PanelId::Server),
         SessionPanel::Details => None,
     }
 }
@@ -317,6 +332,43 @@ fn from_saved_panel(panel: SessionPanel) -> Option<PanelId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_bottom_panel_has_independent_height_focus_and_restore() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Terminal, 2700));
+        state.dispatch(Action::ResizePanel(PanelId::Problems, 3900));
+        state.dispatch(Action::ResizePanel(PanelId::Server, 5100));
+        state.dispatch(Action::ActivatePanel(PanelId::Server));
+        let model = state.model();
+        assert!(model.server.is_some() && model.terminal.is_none() && model.problems.is_none());
+        assert_eq!(state.console_panel(), Some(PanelId::Server));
+        assert!(state.console_focus() && !state.terminal_focus());
+        state.dispatch(Action::ActivatePanel(PanelId::Problems));
+        assert!(state.model().problems.is_some() && state.model().server.is_none());
+        state.dispatch(Action::ActivatePanel(PanelId::Terminal));
+        assert!(state.terminal_focus());
+        state.dispatch(Action::ActivatePanel(PanelId::Server));
+        state.dispatch(Action::TogglePanelMaximized(PanelId::Server));
+        state.dispatch(Action::ToggleAllPanels);
+        let saved = state.panel_session();
+        assert!(saved.server.restore_visible && !saved.server.visible);
+        assert_eq!(saved.server.ratio, 5100);
+        let mut restored = Presentation::default();
+        restored.apply_panel_session(&saved);
+        restored.dispatch(Action::ToggleAllPanels);
+        let model = restored.model();
+        assert!(model.server.is_some() && model.terminal.is_none() && model.problems.is_none());
+        assert_eq!(model.maximized_panel, Some(PanelId::Server));
+        assert_eq!(
+            (
+                model.sizes.terminal_ratio,
+                model.sizes.problems_ratio,
+                model.sizes.server_ratio
+            ),
+            (2700, 3900, 5100)
+        );
+    }
 
     #[test]
     fn plugin_panel_has_independent_saved_width_and_restores_after_hide_all() {

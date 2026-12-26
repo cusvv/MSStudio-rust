@@ -81,20 +81,22 @@ pub(crate) enum PanelId {
     Plugins,
     Notifications,
     Problems,
+    Server,
 }
 
 impl PanelId {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Project,
         Self::Terminal,
         Self::Logs,
         Self::Plugins,
         Self::Notifications,
         Self::Problems,
+        Self::Server,
     ];
 
     pub(crate) const fn is_bottom(self) -> bool {
-        matches!(self, Self::Terminal | Self::Problems)
+        matches!(self, Self::Terminal | Self::Problems | Self::Server)
     }
 
     const fn index(self) -> usize {
@@ -105,6 +107,7 @@ impl PanelId {
             Self::Plugins => 3,
             Self::Notifications => 4,
             Self::Problems => 5,
+            Self::Server => 6,
         }
     }
 }
@@ -125,6 +128,7 @@ pub(crate) struct PanelSizes {
     /// Высота нижней панели по-прежнему в базисных пунктах.
     pub terminal_ratio: u16,
     pub problems_ratio: u16,
+    pub server_ratio: u16,
 }
 
 impl Default for PanelSizes {
@@ -136,6 +140,7 @@ impl Default for PanelSizes {
             notifications_width: DEFAULT_SIDE_WIDTH,
             terminal_ratio: 3300,
             problems_ratio: 3300,
+            server_ratio: 3300,
         }
     }
 }
@@ -149,6 +154,7 @@ impl PanelSizes {
             PanelId::Notifications => (&mut self.notifications_width, MAX_SIDE_WIDTH),
             PanelId::Terminal => (&mut self.terminal_ratio, 10_000),
             PanelId::Problems => (&mut self.problems_ratio, 10_000),
+            PanelId::Server => (&mut self.server_ratio, 10_000),
         };
         let target = value.min(limit);
         if *size == target {
@@ -208,6 +214,7 @@ pub(crate) enum Action {
     TogglePanelMaximized(PanelId),
     /// Боковая ширина — логические единицы, нижняя высота — базисные пункты.
     ResizePanel(PanelId, u16),
+    ResizeServerConsole(u16),
     FocusEditor,
     SetCaret(FileId, usize, usize),
     NavigateStickyScope(FileId, u64, u64, msstudio::editor_engine::Revision, usize),
@@ -346,6 +353,7 @@ pub(crate) struct Presentation {
     plugin_selection: Option<plugins::PluginTarget>,
     build_live: build_live::BuildLive,
     sizes: PanelSizes,
+    server_console_ratio: msstudio::session::ServerConsoleRatio,
     maximized_panel: Option<PanelId>,
     show_menu: bool,
     switcher: Option<SwitchTarget>,
@@ -384,13 +392,14 @@ impl Presentation {
             notifications: notifications::Notifications::default(),
             session: session::Session::default(),
             settings: settings::SettingsState::default(),
-            visible: [true, true, false, false, false, false],
+            visible: [true, true, false, false, false, false, false],
             restore_panels: None,
             focus: FocusTarget::Editor,
             panel_history: Vec::new(),
             plugin_selection: None,
             build_live: build_live::BuildLive::default(),
             sizes: PanelSizes::default(),
+            server_console_ratio: msstudio::session::ServerConsoleRatio::default(),
             maximized_panel: None,
             show_menu: false,
             switcher: None,
@@ -466,8 +475,22 @@ third: value
         self.panel_visible(PanelId::Terminal)
     }
     pub(crate) fn terminal_focus(&self) -> bool {
-        self.terminal_visible()
-            && self.focus == FocusTarget::Panel(PanelId::Terminal)
+        self.terminal_visible() && self.console_focus()
+    }
+
+    pub(crate) fn console_panel(&self) -> Option<PanelId> {
+        if self.panel_visible(PanelId::Server) {
+            Some(PanelId::Server)
+        } else if self.terminal_visible() {
+            Some(PanelId::Terminal)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn console_focus(&self) -> bool {
+        self.console_panel()
+            .is_some_and(|panel| self.focus == FocusTarget::Panel(panel))
             && !self.project_is_modal()
             && self.search.is_none()
             && self.switcher.is_none()
@@ -669,8 +692,13 @@ third: value
             PanelId::Plugins => changed |= self.hide_panel(PanelId::Project),
             PanelId::Logs => changed |= self.hide_panel(PanelId::Notifications),
             PanelId::Notifications => changed |= self.hide_panel(PanelId::Logs),
-            PanelId::Terminal => changed |= self.hide_panel(PanelId::Problems),
-            PanelId::Problems => changed |= self.hide_panel(PanelId::Terminal),
+            PanelId::Terminal | PanelId::Problems | PanelId::Server => {
+                for other in [PanelId::Terminal, PanelId::Problems, PanelId::Server] {
+                    if panel != other {
+                        changed |= self.hide_panel(other);
+                    }
+                }
+            }
         }
         self.visible[panel.index()] = true;
         self.focus_panel(panel) || changed
@@ -997,6 +1025,18 @@ third: value
                     true
                 } else {
                     changed
+                }
+            }
+            Action::ResizeServerConsole(value) => {
+                if self.panel_visible(PanelId::Server)
+                    && let Some(ratio) =
+                        msstudio::session::ServerConsoleRatio::from_basis_points(value)
+                    && ratio != self.server_console_ratio
+                {
+                    self.server_console_ratio = ratio;
+                    true
+                } else {
+                    false
                 }
             }
             Action::FocusEditor => self.set_focus(FocusTarget::Editor),

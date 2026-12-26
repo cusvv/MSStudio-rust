@@ -15,8 +15,8 @@ use eframe::egui::{
 use msstudio::{
     projects::{ProjectError, ProjectRepository, RootBinding, ServerLaunch},
     terminal::{
-        CellPosition, Directory, Failure, Flags, Input, Mode, Program, RGB, Screen, Session,
-        Sessions, Shape, Size, Status, Tab, TabId,
+        CellPosition, Directory, Failure, Flags, Input, Mode, Program, RGB, Screen, ServerMetrics,
+        Session, SessionGroup, Sessions, Shape, Size, Status, Tab, TabId,
     },
 };
 use raw_window_handle::RawDisplayHandle;
@@ -51,7 +51,7 @@ pub(super) enum Close {
 
 pub(super) enum Poll {
     None,
-    Hide,
+    Hide { shell: bool, server: bool },
     CloseWindow,
 }
 
@@ -101,6 +101,7 @@ struct MouseDrag {
 #[derive(Default)]
 pub(super) struct Pane {
     sessions: Sessions<TerminalTab>,
+    group: SessionGroup,
     restart: Option<servers::PendingRestart>,
     panel_visible: Cell<bool>,
     screen: RefCell<Option<Screen>>,
@@ -108,7 +109,8 @@ pub(super) struct Pane {
     grid: Cell<Option<Grid>>,
     size: Cell<Size>,
     request: Cell<Option<Request>>,
-    notice: Cell<Option<Key>>,
+    shell_notice: Cell<Option<Key>>,
+    server_notice: Cell<Option<Key>>,
     keys: RefCell<KeyState>,
     drag: Cell<Option<MouseDrag>>,
     links: RefCell<links::Gesture>,
@@ -122,12 +124,28 @@ impl Pane {
     pub fn display(&self, display: Option<RawDisplayHandle>) {
         self.display.set(display);
     }
-    pub fn has_session(&self) -> bool {
-        !self.sessions.is_empty()
+    pub fn group(&self) -> SessionGroup {
+        self.group
+    }
+
+    pub fn has_session(&self, group: SessionGroup) -> bool {
+        !self.sessions.is_empty_group(group)
     }
 
     fn session(&self) -> Option<&Session> {
-        self.sessions.active().map(|tab| &tab.value.session)
+        self.sessions
+            .active(self.group)
+            .map(|tab| &tab.value.session)
+    }
+
+    pub fn metrics(&self) -> Option<ServerMetrics> {
+        if self.group != SessionGroup::Server || !self.panel_visible.get() {
+            return None;
+        }
+        let tab = self.sessions.active(SessionGroup::Server)?;
+        (!tab.retiring && tab.value.session.status().live())
+            .then(|| tab.value.session.metrics())
+            .flatten()
     }
 
     fn active_running(&self) -> bool {
@@ -150,18 +168,42 @@ impl Pane {
             })
     }
 
-    pub fn visible(&self, visible: bool) {
-        self.panel_visible.set(visible);
-        if !visible {
-            self.cancel_local_drag();
-            self.links.borrow_mut().clear();
-            self.scrollbar.borrow_mut().cancel();
+    /// Переключение видимой панели не меняет выбранные вкладки групп.
+    /// Старый владелец освобождает Focus/IME/мышь до любой смены группы.
+    pub fn show_group(&mut self, context: &Context, group: Option<SessionGroup>) {
+        let visible = group.is_some();
+        let group = group.unwrap_or(self.group);
+        if self.group != group || self.panel_visible.get() != visible {
+            self.release_input(context);
+            self.group = group;
+            self.panel_visible.set(visible);
+            context.request_repaint();
         }
-        let active = self.sessions.active_id();
+        self.sync_visibility();
+    }
+
+    fn sync_visibility(&self) {
+        let active = self
+            .panel_visible
+            .get()
+            .then(|| self.sessions.active_id(self.group))
+            .flatten();
+        // Сперва выключаем всех старых владельцев, затем включаем только
+        // выбранную видимую вкладку. Метрики shell и скрытых серверов не нужны.
         for tab in self.sessions.tabs() {
-            tab.value
-                .session
-                .visible(visible && Some(tab.id) == active && !tab.retiring);
+            if Some(tab.id) != active || tab.retiring {
+                tab.value.session.set_metrics_enabled(false);
+                tab.value.session.visible(false);
+            }
+        }
+        if let Some(tab) = active
+            .and_then(|id| self.sessions.get(id))
+            .filter(|tab| !tab.retiring)
+        {
+            let session = &tab.value.session;
+            session.visible(true);
+            session
+                .set_metrics_enabled(tab.group == SessionGroup::Server && session.status().live());
         }
     }
 
@@ -194,12 +236,23 @@ impl Pane {
         });
     }
 
-    fn set_notice(&self, notice: Key) {
-        if let Some(tab) = self.sessions.active() {
+    fn group_notice(&self, group: SessionGroup) -> &Cell<Option<Key>> {
+        match group {
+            SessionGroup::Shell => &self.shell_notice,
+            SessionGroup::Server => &self.server_notice,
+        }
+    }
+
+    fn set_group_notice(&self, group: SessionGroup, notice: Key) {
+        if let Some(tab) = self.sessions.active(group) {
             tab.value.notice.set(Some(notice));
         } else {
-            self.notice.set(Some(notice));
+            self.group_notice(group).set(Some(notice));
         }
+    }
+
+    fn set_notice(&self, notice: Key) {
+        self.set_group_notice(self.group, notice);
     }
 
     pub fn start(
@@ -229,12 +282,25 @@ impl Pane {
         if self.closing_window || self.confirm.is_some() {
             return false;
         }
+        let group = match &program {
+            Program::Shell(_) => SessionGroup::Shell,
+            Program::Server(_) => SessionGroup::Server,
+        };
         if replace.is_none() && !self.sessions.can_open() {
-            self.set_notice(Key::TerminalSessionLimit);
+            self.set_group_notice(group, Key::TerminalSessionLimit);
             context.request_repaint();
             return false;
         }
-        self.release_input(context);
+        if replace.is_some_and(|id| {
+            self.sessions
+                .get(id)
+                .is_none_or(|tab| tab.retiring || tab.group != group)
+        }) {
+            return false;
+        }
+        if group == self.group {
+            self.release_input(context);
+        }
         let wake = context.clone();
         let size = self.size.get();
         let colors = palette.terminal;
@@ -251,25 +317,34 @@ impl Pane {
         };
         let created = match replace {
             Some(id) => self.sessions.replace(id, create),
-            None => self.sessions.open(create),
+            None => self.sessions.open(group, create),
         };
-        self.notice.set(None);
-        self.visible(true);
-        context.request_repaint();
+        if created.is_some() {
+            self.group_notice(group).set(None);
+            self.sync_visibility();
+            context.request_repaint();
+        }
         created.is_some()
     }
 
     pub fn select_tab(&mut self, context: &Context, id: TabId) -> bool {
-        if self.sessions.get(id).is_none_or(|tab| tab.retiring)
-            || self.closing_window
-            || self.confirm.is_some()
-        {
+        if self.closing_window || self.confirm.is_some() {
             return false;
         }
-        if self.sessions.active_id() != Some(id) {
-            self.release_input(context);
+        let Some(group) = self
+            .sessions
+            .get(id)
+            .filter(|tab| !tab.retiring)
+            .map(|tab| tab.group)
+        else {
+            return false;
+        };
+        if self.sessions.active_id(group) != Some(id) {
+            if group == self.group {
+                self.release_input(context);
+            }
             self.sessions.select(id);
-            self.visible(self.panel_visible.get());
+            self.sync_visibility();
             context.request_repaint();
         }
         true
@@ -298,6 +373,8 @@ impl Pane {
     }
 
     pub fn poll(&mut self, ctx: &Context, mut report_failure: impl FnMut(Key)) -> Poll {
+        let had_shell = !self.sessions.is_empty_group(SessionGroup::Shell);
+        let had_server = !self.sessions.is_empty_group(SessionGroup::Server);
         let removed = self.sessions.poll(|tab| {
             if tab.session.take_overflow() {
                 tab.notice.set(Some(Key::TerminalInputLimit));
@@ -320,14 +397,17 @@ impl Pane {
             }
             done
         });
+        self.sync_visibility();
         if self.closing_window && self.sessions.is_empty() {
             self.closing_window = false;
             return Poll::CloseWindow;
         }
         if removed {
             ctx.request_repaint();
-            if self.sessions.is_empty() {
-                return Poll::Hide;
+            let shell = had_shell && self.sessions.is_empty_group(SessionGroup::Shell);
+            let server = had_server && self.sessions.is_empty_group(SessionGroup::Server);
+            if shell || server {
+                return Poll::Hide { shell, server };
             }
         }
         // A worker can signal final status just before returning, so only
@@ -403,7 +483,7 @@ impl Pane {
                     self.stop_server(id);
                     return;
                 }
-                if self.sessions.active_id() == Some(id) {
+                if self.sessions.active_id(self.group) == Some(id) {
                     self.release_input(ctx);
                 }
                 self.sessions.get(id).unwrap().value.session.stop();
@@ -418,7 +498,7 @@ impl Pane {
                 self.closing_window = true;
             }
         }
-        self.visible(self.panel_visible.get());
+        self.sync_visibility();
         ctx.request_repaint();
         ctx.request_repaint_after(Duration::from_millis(16));
     }
@@ -428,6 +508,8 @@ impl Pane {
         // All owned children are signaled before dropping any. Normal close
         // already waited asynchronously; teardown is only the existing fallback.
         for tab in self.sessions.tabs() {
+            tab.value.session.set_metrics_enabled(false);
+            tab.value.session.visible(false);
             tab.value.session.stop();
         }
         self.sessions = Sessions::default();
@@ -570,7 +652,7 @@ impl Pane {
     }
 
     fn header_status(&self, l: Localization) -> Option<String> {
-        if let Some(tab) = self.sessions.active() {
+        if let Some(tab) = self.sessions.active(self.group) {
             if let Some(notice) = tab.value.notice.get() {
                 return Some(l.text(notice).to_owned());
             }
@@ -587,19 +669,25 @@ impl Pane {
     }
 
     fn status_text(&self, l: Localization) -> String {
-        if let Some(tab) = self.sessions.active() {
+        if let Some(tab) = self.sessions.active(self.group) {
             tab.value
                 .notice
                 .get()
                 .map(|key| l.text(key).to_owned())
                 .unwrap_or_else(|| Self::tab_status(tab, l))
-        } else if self.sessions.retiring() {
+        } else if self.sessions.retiring_group(self.group) {
             l.text(Key::TerminalClosing).into()
         } else {
-            self.notice
+            self.group_notice(self.group)
                 .get()
                 .map(|key| l.text(key).to_owned())
-                .unwrap_or_else(|| l.text(Key::TerminalIdle).into())
+                .unwrap_or_else(|| {
+                    l.text(match self.group {
+                        SessionGroup::Shell => Key::TerminalIdle,
+                        SessionGroup::Server => Key::ServerConsoleIdle,
+                    })
+                    .into()
+                })
         }
     }
 
@@ -665,7 +753,7 @@ impl Pane {
         self.grid.set(Some(grid));
         let response = ui.interact(
             body,
-            ui.make_persistent_id(("terminal-screen", self.sessions.active_id())),
+            ui.make_persistent_id(("terminal-screen", self.sessions.active_id(self.group))),
             Sense::click_and_drag(),
         );
         if ui.is_enabled()
@@ -743,7 +831,7 @@ impl Pane {
             grid,
             screen,
             nerd.as_ref(),
-            model.active,
+            CaretPaint::for_status(&session.status(), model.active),
             (links_enabled, hovered_link),
             color(palette.editor.link),
         );
@@ -822,7 +910,7 @@ impl Pane {
         ui.painter().rect_filled(track, 0., rgb(screen.background));
         let scrollbar_view = scrollbar::View {
             track,
-            tab: self.sessions.active_id().expect("active session"),
+            tab: self.sessions.active_id(self.group).expect("active session"),
             screen,
             palette,
             interactive: ui.is_enabled()
@@ -893,7 +981,7 @@ impl Pane {
             response.context_menu(|ui| {
                 if ui.button(localization.text(Key::TerminalCopy)).clicked() {
                     self.request
-                        .set(self.sessions.active_id().map(Request::Copy));
+                        .set(self.sessions.active_id(self.group).map(Request::Copy));
                     ui.close();
                 }
                 if ui
@@ -904,7 +992,7 @@ impl Pane {
                     .clicked()
                 {
                     self.request
-                        .set(self.sessions.active_id().map(Request::Paste));
+                        .set(self.sessions.active_id(self.group).map(Request::Paste));
                     ui.close();
                 }
             });
@@ -921,7 +1009,7 @@ impl Pane {
         }
     }
     pub fn owns(&self, id: TabId) -> bool {
-        self.sessions.active_id() == Some(id)
+        self.panel_visible.get() && self.sessions.active_id(self.group) == Some(id)
     }
     pub fn open_link(&self, ctx: &Context, id: TabId) {
         if let Some(address) = self.links.borrow_mut().take(id)
@@ -978,7 +1066,7 @@ impl Pane {
         let mode = self.mode();
         let mut state = self.keys.borrow_mut();
         let focused = ctx.input(|i| i.focused) && !egui::Popup::is_any_open(ctx);
-        let owned = owner && focused;
+        let owned = owner && focused && self.panel_visible.get();
         if !owned || self.changes_owner() {
             self.cancel_local_drag();
         }
@@ -1028,7 +1116,7 @@ impl Pane {
             return;
         }
         let intents = ctx.input_mut(|i| reduce_input(&mut state, &mut i.events, i.modifiers, mode));
-        if intents.contains(&Intent::NewTab) {
+        if self.group == SessionGroup::Shell && intents.contains(&Intent::NewTab) {
             self.cancel_local_drag();
             state.reset(ctx.input(|i| i.modifiers));
             self.request.set(Some(Request::NewTab));
@@ -1064,7 +1152,11 @@ impl Pane {
         }
         let cache = self.screen.borrow();
         let Some(screen) = cache.as_ref() else { return };
-        let Some(tab) = self.sessions.active_id().filter(|id| *id == gesture.tab()) else {
+        let Some(tab) = self
+            .sessions
+            .active_id(self.group)
+            .filter(|id| *id == gesture.tab())
+        else {
             self.cancel_local_drag();
             return;
         };
@@ -1105,7 +1197,10 @@ impl Pane {
                 .collect::<Vec<_>>()
         });
         let hovered = response.contains_pointer();
-        let id = self.sessions.active_id().expect("active terminal");
+        let id = self
+            .sessions
+            .active_id(self.group)
+            .expect("active terminal");
         if self
             .drag
             .get()
@@ -1512,12 +1607,31 @@ fn reduce_input(
 fn rgb(c: RGB) -> Color32 {
     Color32::from_rgb(c.r, c.g, c.b)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaretPaint {
+    Hidden,
+    Inactive,
+    Active,
+}
+
+impl CaretPaint {
+    fn for_status(status: &Status, active: bool) -> Self {
+        if !status.accepts_input() {
+            Self::Hidden
+        } else if active {
+            Self::Active
+        } else {
+            Self::Inactive
+        }
+    }
+}
+
 fn paint_screen(
     painter: &egui::Painter,
     grid: Grid,
     screen: &Screen,
     nerd: Option<&FontId>,
-    active: bool,
+    caret: CaretPaint,
     links: (bool, Option<&msstudio::terminal::TerminalLink>),
     blue: Color32,
 ) {
@@ -1551,7 +1665,14 @@ fn paint_screen(
         }
         index = end;
     }
-    let cursor = screen.cursor;
+    // Снимок завершённого PTY хранит курсор последнего кадра. Не рисуем
+    // его и не инвертируем цвет ячейки, если процесс уже не принимает ввод.
+    let cursor = if caret == CaretPaint::Hidden {
+        None
+    } else {
+        screen.cursor
+    };
+    let active = caret == CaretPaint::Active;
     if let Some(c) = cursor {
         let rect = rect_for(c.row, c.column, 1);
         let color = rgb(c.color);
@@ -1713,9 +1834,114 @@ mod tests {
         }
     }
     #[test]
+    fn caret_and_cell_inversion_follow_session_input_lifecycle() {
+        use msstudio::terminal::{CellView, CursorView};
+        use std::{path::PathBuf, sync::Arc};
+
+        let background = RGB { r: 0, g: 0, b: 0 };
+        let foreground = RGB { r: 0, g: 200, b: 0 };
+        let grid = Grid {
+            rect: Rect::from_min_size(pos2(20., 20.), vec2(10., 20.)),
+            cell: vec2(10., 20.),
+            cols: 1,
+            rows: 1,
+        };
+        let screen = Screen {
+            columns: 1,
+            rows: 1,
+            mode: Mode::NONE,
+            scroll_offset: 0,
+            history_size: 0,
+            selection_line: None,
+            background,
+            cursor: Some(CursorView {
+                row: 0,
+                column: 0,
+                shape: Shape::Block,
+                color: RGB {
+                    r: 255,
+                    g: 255,
+                    b: 255,
+                },
+            }),
+            cells: vec![CellView {
+                row: 0,
+                column: 0,
+                character: 'X',
+                combining: vec![],
+                foreground,
+                background,
+                flags: Flags::empty(),
+            }],
+            links: vec![],
+        };
+        for (status, visible) in [
+            (Status::Starting, false),
+            (
+                Status::Running {
+                    shell: Arc::from("java"),
+                    directory: Arc::new(PathBuf::from(".")),
+                },
+                true,
+            ),
+            (Status::Stopping, true),
+            (Status::Closing, false),
+            (Status::Exited(Some(143)), false),
+            (Status::Failed(Failure::Worker), false),
+        ] {
+            for active in [false, true] {
+                let output = Context::default().run_headless_ui(egui::RawInput::default(), |ui| {
+                    paint_screen(
+                        ui.painter(),
+                        grid,
+                        &screen,
+                        None,
+                        CaretPaint::for_status(&status, active),
+                        (false, None),
+                        Color32::BLUE,
+                    );
+                });
+                let rect = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(rect) if rect.rect == grid.rect => Some(rect),
+                    _ => None,
+                });
+                assert_eq!(rect.is_some(), visible, "{status:?}, focus={active}");
+                if let Some(rect) = rect {
+                    if active {
+                        assert_eq!(rect.fill, Color32::WHITE);
+                    } else {
+                        assert_eq!(rect.stroke.color, Color32::WHITE);
+                    }
+                }
+                let text = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(text) if text.galley.text() == "X" => Some(text),
+                        _ => None,
+                    })
+                    .expect("вывод PTY остаётся видимым");
+                assert_eq!(
+                    text.fallback_color,
+                    if visible && active {
+                        rgb(background)
+                    } else {
+                        rgb(foreground)
+                    }
+                );
+                assert!(screen.cursor.is_some());
+            }
+        }
+    }
+
+    #[test]
     fn empty_or_ended_terminal_shortcut_and_local_selection_keep_owner() {
         let ctx = Context::default();
-        let pane = Pane::default();
+        let mut pane = Pane::default();
+        ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            pane.show_group(ui.ctx(), Some(SessionGroup::Shell));
+        })
+        .drop_without_applying_deltas();
         let shifted = Modifiers::CTRL | Modifiers::SHIFT;
         let shortcut = || Event::Key {
             key: KeyboardKey::T,
@@ -1781,6 +2007,59 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert!(pane.drag.get().is_none());
+    }
+
+    #[test]
+    fn new_tab_shortcut_is_shell_only_and_group_switch_discards_old_request() {
+        let ctx = Context::default();
+        let mut pane = Pane::default();
+        let events = || {
+            vec![Event::Key {
+                key: KeyboardKey::T,
+                physical_key: Some(KeyboardKey::T),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+            }]
+        };
+        let show = |pane: &mut Pane, group| {
+            ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+                pane.show_group(ui.ctx(), group);
+            })
+            .drop_without_applying_deltas();
+        };
+        let frame = |pane: &Pane, events| {
+            ctx.run_headless_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| pane.keyboard(ui.ctx(), true, false),
+            )
+            .drop_without_applying_deltas();
+        };
+
+        // Обе панели могут быть пустыми; ни одна смена вида сама не запускает PTY.
+        assert!(!pane.has_session(SessionGroup::Shell));
+        assert!(!pane.has_session(SessionGroup::Server));
+        show(&mut pane, Some(SessionGroup::Server));
+        frame(&pane, events());
+        assert_eq!(pane.group(), SessionGroup::Server);
+        assert!(pane.take_request().is_none());
+        assert!(pane.metrics().is_none());
+        frame(&pane, vec![release(KeyboardKey::T, Modifiers::NONE)]);
+
+        show(&mut pane, Some(SessionGroup::Shell));
+        frame(&pane, events());
+        assert!(pane.changes_owner());
+        show(&mut pane, Some(SessionGroup::Server));
+        assert!(pane.take_request().is_none());
+        assert!(!pane.changes_owner());
+        frame(&pane, vec![release(KeyboardKey::T, Modifiers::NONE)]);
+        show(&mut pane, None);
+        frame(&pane, events());
+        assert!(pane.take_request().is_none());
+        assert!(pane.metrics().is_none());
     }
 
     #[test]

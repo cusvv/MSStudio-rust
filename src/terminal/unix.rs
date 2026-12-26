@@ -157,6 +157,13 @@ impl Pty {
         let pid = self.child.id() as libc::pid_t;
         !self.reaped && pid > 1 && unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
     }
+    fn read_metrics(&self, probe: &metrics::ProcessProbe) -> metrics::RawMetrics {
+        // До reap PID принадлежит этому Child; после reap к нему не обращаемся.
+        if self.reaped {
+            return metrics::RawMetrics::default();
+        }
+        probe.read(self.child.id())
+    }
     fn wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
         self.reaped |= status.is_some();
@@ -357,6 +364,12 @@ fn run_command(
             .map_err(|_| Failure::Pty)?,
     );
     let mut pty = spawn(command, cwd, size)?;
+    let mut server_metrics = server.then(|| {
+        (
+            metrics::Sampler::new(Instant::now()),
+            metrics::ProcessProbe::new(pty.child.id()),
+        )
+    });
     {
         let mut status = shared.mail.status.lock().unwrap();
         if *status == Status::Starting {
@@ -450,6 +463,13 @@ fn run_command(
                 pending = input.encode(mode);
             }
         }
+        if let Some((sampler, probe)) = &mut server_metrics
+            && sampler.sample(&shared.mail.metrics, Instant::now(), || {
+                pty.read_metrics(probe)
+            })
+        {
+            (shared.mail.wake)();
+        }
         // Linux/macOS both support poll; control socket coalesces writes/resizes,
         // SIGCHLD wakes reaping even if a descendant still holds the slave fd.
         let mut fds = [
@@ -478,15 +498,14 @@ fn run_command(
                 revents: 0,
             },
         ];
-        let timeout = parser
-            .sync_timeout()
-            .sync_timeout()
-            .map(|t| {
-                t.saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(i32::MAX as u128) as i32
-            })
-            .unwrap_or(-1);
+        let deadline = metrics::earliest(
+            parser.sync_timeout().sync_timeout(),
+            server_metrics
+                .as_ref()
+                .and_then(|(sampler, _)| sampler.deadline()),
+        );
+        let timeout = metrics::timeout_millis(deadline, Instant::now(), i32::MAX as u32)
+            .map_or(-1, |timeout| timeout as i32);
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
         if ready < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -495,8 +514,15 @@ fn run_command(
             return Err(Failure::Pty);
         }
         if ready == 0 {
-            parser.stop_sync(&mut *shared.term.lock().unwrap());
-            shared.mail.changed();
+            // Истечение срока замера не завершает синхронный VT-блок.
+            if parser
+                .sync_timeout()
+                .sync_timeout()
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
+                parser.stop_sync(&mut *shared.term.lock().unwrap());
+                shared.mail.changed();
+            }
             continue;
         }
         if fds[1].revents != 0 {
@@ -543,6 +569,7 @@ fn run_command(
             }
         }
         if let Some(status) = pty.wait().map_err(|_| Failure::Pty)? {
+            shared.mail.metrics.set_enabled(false);
             // Preserve the tail already buffered by the kernel without waiting
             // on a descendant keeping the slave open after the shell exits.
             for _ in (0..64).take_while(|_| render_output && tty_open) {
@@ -687,6 +714,98 @@ mod tests {
         drop(term);
         fs::remove_dir(path).unwrap();
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_metrics_track_owned_child_only_while_visible_and_clear_on_exit() {
+        let path = synthetic_dir();
+        let cwd = open_registered_root(&fs::canonicalize(&path).unwrap()).unwrap();
+        let wakes = Arc::new(AtomicU64::new(0));
+        let wake_count = wakes.clone();
+        let shared = Shared::new(
+            Size::default(),
+            TerminalPalette::from_rgb(0xffffff, 0, 0x2a4371, 0xffffff),
+            move || {
+                wake_count.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let (wake, reader) = UnixStream::pair().unwrap();
+        wake.set_nonblocking(true).unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut command = Command::new("/bin/sh");
+        // Синтетический непосредственный ребёнок блокируется на вводе;
+        // метрики не требуют запуска JVM и не относятся к другой сборке.
+        command.env_clear().env("PATH", "/usr/bin:/bin").args([
+            "-c",
+            r#"while IFS= read -r line; do [ "$line" = quit ] && exit 0; done"#,
+        ]);
+        let worker_shared = shared.clone();
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            let code = run_command(
+                &worker_shared,
+                reader,
+                command,
+                cwd,
+                worker_path,
+                true,
+                spawn_pty,
+            )
+            .unwrap();
+            worker_shared.mail.status(Status::Exited(code));
+        });
+        let mut session = Session {
+            shared,
+            signal: Some(wake),
+            worker: Some(worker),
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(session.status(), Status::Running { .. }) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(session.status(), Status::Running { .. }));
+        assert_eq!(session.metrics(), None);
+        let sample = |session: &Session| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(sample) = session.metrics() {
+                    return sample;
+                }
+                assert!(Instant::now() < deadline && session.status().live());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        session.set_metrics_enabled(true);
+        let first = sample(&session);
+        assert!(first.resident_bytes.is_some());
+        // Здесь отображается время собственного сеанса, а не процесса,
+        // запущенного сторонним приложением.
+        assert_eq!(first.cpu_percent, None);
+        session.visible(false);
+        session.set_metrics_enabled(true);
+        assert_eq!(session.metrics(), None);
+        // Даём предыдущему уведомлению завершиться и проверяем полный
+        // интервал замера: скрытый сервер не будит GUI.
+        std::thread::sleep(Duration::from_millis(30));
+        let count = wakes.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1_100));
+        assert_eq!(wakes.load(Ordering::Relaxed), count);
+        assert_eq!(session.metrics(), None);
+        session.visible(true);
+        session.set_metrics_enabled(true);
+        let again = sample(&session);
+        assert_eq!(again.cpu_percent, None);
+        assert!(again.uptime > first.uptime);
+        assert!(session.input(Input::Bytes(b"quit\n".to_vec())));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.worker_joined());
+        assert_eq!(session.status(), Status::Exited(Some(0)));
+        assert_eq!(session.metrics(), None);
+        fs::remove_dir(path).unwrap();
+    }
+
     #[test]
     fn server_stop_waits_for_child_after_pseudoterminal_eof() {
         let path = synthetic_dir();

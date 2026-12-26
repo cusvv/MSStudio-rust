@@ -21,7 +21,7 @@ impl Pane {
     fn server_tab(&self, binding: &RootBinding) -> Option<&Tab<TerminalTab>> {
         // Один и тот же канонический каталог может быть открыт в двух
         // проектах. Проверяем путь, а не только ID логической ссылки.
-        self.sessions.tabs().iter().find(|tab| {
+        self.sessions.tabs_in(SessionGroup::Server).find(|tab| {
             !tab.retiring
                 && tab
                     .value
@@ -154,7 +154,7 @@ impl Pane {
             let running = owner.path();
             root.starts_with(running) || running.starts_with(root)
         };
-        self.sessions.tabs().iter().any(|tab| {
+        self.sessions.tabs_in(SessionGroup::Server).any(|tab| {
             tab.value.server.as_ref().is_some_and(|target| {
                 covers(target.binding())
                     && (tab.value.session.status().live() || !tab.value.session.worker_done())
@@ -166,9 +166,8 @@ impl Pane {
 
     pub(in crate::ui) fn live_server_tab(&self) -> Option<TabId> {
         self.sessions
-            .tabs()
-            .iter()
-            .find(|tab| tab.value.server.is_some() && tab.value.session.status().live())
+            .tabs_in(SessionGroup::Server)
+            .find(|tab| tab.value.session.status().live())
             .map(|tab| tab.id)
     }
 
@@ -179,7 +178,7 @@ impl Pane {
         if let Some(tab) = self
             .sessions
             .get(id)
-            .filter(|tab| !tab.retiring && tab.value.server.is_some())
+            .filter(|tab| !tab.retiring && tab.group == SessionGroup::Server)
         {
             tab.value.session.terminate();
         }

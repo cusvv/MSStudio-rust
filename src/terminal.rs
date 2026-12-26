@@ -24,6 +24,7 @@ use alacritty_terminal::{
 mod ingress;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod java;
+mod metrics;
 mod screen;
 mod screen_links;
 mod tabs;
@@ -35,9 +36,10 @@ pub use alacritty_terminal::{
     term::{TermMode as Mode, cell::Flags},
     vte::ansi::{CursorShape as Shape, Rgb as RGB},
 };
+pub use metrics::ServerMetrics;
 pub use screen::{CellView, CursorView, Screen, TerminalPalette};
 pub use screen_links::TerminalLink;
-pub use tabs::{MAX_SESSIONS, Sessions, Tab, TabId};
+pub use tabs::{MAX_SESSIONS, SessionGroup, Sessions, Tab, TabId};
 
 pub const HISTORY: usize = 3_000;
 pub const MAX_COLS: u16 = 300;
@@ -396,6 +398,7 @@ struct Mailbox {
     queue: Mutex<Queue>,
     colors: Mutex<Vec<ColorReply>>,
     status: Mutex<Status>,
+    metrics: metrics::Slot,
     size: Mutex<Size>,
     palette: TerminalPalette,
     visible: AtomicBool,
@@ -414,7 +417,12 @@ impl Mailbox {
         }
     }
     fn status(&self, status: Status) {
-        *self.status.lock().unwrap() = status;
+        let mut current = self.status.lock().unwrap();
+        if !status.live() {
+            self.metrics.set_enabled(false);
+        }
+        *current = status;
+        drop(current);
         self.dirty.store(true, Ordering::Release);
         (self.wake)();
     }
@@ -468,6 +476,7 @@ impl Shared {
             queue: Default::default(),
             colors: Default::default(),
             status: Mutex::new(Status::Starting),
+            metrics: Default::default(),
             size: Mutex::new(size),
             palette,
             visible: AtomicBool::new(true),
@@ -554,11 +563,37 @@ impl Session {
     }
     pub fn visible(&self, visible: bool) {
         let before = self.shared.mail.visible.swap(visible, Ordering::AcqRel);
-        if visible && !before {
+        if !visible {
+            self.set_metrics_enabled(false);
+        } else if !before {
             self.shared.mail.dirty.store(true, Ordering::Release);
             (self.shared.mail.wake)();
         }
     }
+
+    /// Последний снимок непосредственного серверного процесса.
+    /// Возвращается только короткая копия; системных вызовов здесь нет.
+    pub fn metrics(&self) -> Option<ServerMetrics> {
+        self.shared.mail.metrics.snapshot()
+    }
+
+    /// Включает измерение в существующем PTY worker. Скрытие сразу
+    /// отключает подписку и очищает снимок, повторный вызов не будит worker.
+    pub fn set_metrics_enabled(&self, enabled: bool) {
+        let status = self.shared.mail.status.lock().unwrap();
+        let enabled = enabled
+            && self.shared.mail.visible.load(Ordering::Acquire)
+            && matches!(
+                *status,
+                Status::Starting | Status::Running { .. } | Status::Stopping
+            );
+        let changed = self.shared.mail.metrics.set_enabled(enabled);
+        drop(status);
+        if changed {
+            self.notify();
+        }
+    }
+
     fn notify(&self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(mut signal) = self.signal.as_ref() {
@@ -717,6 +752,7 @@ impl Session {
         let mut status = self.shared.mail.status.lock().unwrap();
         if status.live() && *status != Status::Closing {
             *status = Status::Closing;
+            self.shared.mail.metrics.set_enabled(false);
             drop(status);
             self.shared.mail.queue.lock().unwrap().stop = true;
             (self.shared.mail.wake)();

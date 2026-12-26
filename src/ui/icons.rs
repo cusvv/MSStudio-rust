@@ -120,6 +120,14 @@ pub(super) fn glyph(painter: &Painter, icon: Icon, center: Pos2, side: f32, rgb:
             );
             painter.circle_filled(point((10., 14.)), 1.2 * scale, color(rgb));
         }
+        Icon::Server => {
+            rect(3., 3.8, 17., 9.1, 1.4);
+            rect(3., 10.9, 17., 16.2, 1.4);
+            for y in [6.45, 13.55] {
+                painter.circle_filled(point((6., y)), 0.8 * scale, color(rgb));
+                path(&[(9., y), (14., y)]);
+            }
+        }
         Icon::Terminal => {
             rect(2.8, 4.4, 17.2, 15.6, 2.);
             path(&[(6.3, 7.7), (8.8, 10.), (6.3, 12.3)]);

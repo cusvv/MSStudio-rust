@@ -1,4 +1,4 @@
-use eframe::egui::{CursorIcon, PointerButton, Rect, Sense, Ui, Vec2, pos2, vec2};
+use eframe::egui::{CursorIcon, Id, PointerButton, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 use msstudio::session::MAX_SIDE_WIDTH;
 
 use crate::{
@@ -21,6 +21,7 @@ pub(super) struct WorkbenchLayout {
     pub notifications: Option<Rect>,
     pub editor: Rect,
     pub terminal: Option<Rect>,
+    pub server: Option<Rect>,
     pub problems: Option<Rect>,
     pub status: Rect,
     dividers: Vec<PanelDivider>,
@@ -73,30 +74,15 @@ impl PanelDivider {
                 .flatten();
         }
 
-        // Для боковых панелей округляем полное перемещение от начала
-        // захвата, а не каждое дробное смещение мыши на HiDPI.
-        let start_id = id.with("side-width-at-start");
-        if response.drag_started_by(PointerButton::Primary) {
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(start_id, self.current_size));
-            return None;
-        }
-        if response.drag_stopped_by(PointerButton::Primary) {
-            ui.ctx().data_mut(|data| data.remove::<f32>(start_id));
-            return None;
-        }
-        if !response.dragged_by(PointerButton::Primary) || response.drag_delta().x == 0. {
-            return None;
-        }
-        let start = ui.ctx().data(|data| data.get_temp::<f32>(start_id))?;
-        self.action(start, response.total_drag_delta()?)
+        horizontal_drag(ui, id, &response, self.current_size, self.total_size)
+            .and_then(|(start, delta)| self.action(start, delta))
     }
 
     fn action(self, start: f32, delta: Vec2) -> Option<Action> {
         let change = match self.panel {
             PanelId::Project | PanelId::Plugins => delta.x,
             PanelId::Logs | PanelId::Notifications => -delta.x,
-            PanelId::Terminal | PanelId::Problems => -delta.y,
+            PanelId::Terminal | PanelId::Problems | PanelId::Server => -delta.y,
         };
         let maximum = self.max_size.max(0.);
         let minimum = metrics::SPLITTER_MIN.min(maximum);
@@ -119,6 +105,54 @@ impl PanelDivider {
         }
         Some(Action::ResizePanel(self.panel, width))
     }
+}
+
+#[derive(Clone, Copy)]
+struct HorizontalDragOrigin {
+    size: f32,
+    extent: f32,
+}
+
+/// Оба горизонтальных разделителя используют полное перемещение от начала
+/// захвата; промежуточное округление и изменение размера окна не портят
+/// предпочтительную ширину/долю.
+pub(super) fn horizontal_drag(
+    ui: &Ui,
+    id: Id,
+    response: &Response,
+    current_size: f32,
+    extent: f32,
+) -> Option<(f32, Vec2)> {
+    let start_id = id.with("horizontal-drag-origin");
+    if response.drag_started_by(PointerButton::Primary) {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                start_id,
+                HorizontalDragOrigin {
+                    size: current_size,
+                    extent,
+                },
+            )
+        });
+        return None;
+    }
+    if response.drag_stopped_by(PointerButton::Primary) {
+        ui.ctx()
+            .data_mut(|data| data.remove::<HorizontalDragOrigin>(start_id));
+        return None;
+    }
+    if !response.dragged_by(PointerButton::Primary) || response.drag_delta().x == 0. {
+        return None;
+    }
+    let start = ui
+        .ctx()
+        .data(|data| data.get_temp::<HorizontalDragOrigin>(start_id))?;
+    if (start.extent - extent).abs() > f32::EPSILON {
+        ui.ctx()
+            .data_mut(|data| data.remove::<HorizontalDragOrigin>(start_id));
+        return None;
+    }
+    Some((start.size, response.total_drag_delta()?))
 }
 
 impl WorkbenchLayout {
@@ -151,7 +185,9 @@ impl WorkbenchLayout {
         let maxed = model.maximized_panel;
 
         // Bottom stripe spans the whole workspace in the default (non-widescreen) layout.
-        let bottom_panel = if model.problems.is_some() {
+        let bottom_panel = if model.server.is_some() {
+            Some((PanelId::Server, model.sizes.server_ratio))
+        } else if model.problems.is_some() {
             Some((PanelId::Problems, model.sizes.problems_ratio))
         } else if model.terminal.is_some() {
             Some((PanelId::Terminal, model.sizes.terminal_ratio))
@@ -311,6 +347,7 @@ impl WorkbenchLayout {
             notifications: right_rect.filter(|_| right_panel == PanelId::Notifications),
             editor,
             terminal: bottom.filter(|_| model.terminal.is_some()),
+            server: bottom.filter(|_| model.server.is_some()),
             problems: bottom.filter(|_| model.problems.is_some()),
             status,
             dividers,
@@ -318,7 +355,7 @@ impl WorkbenchLayout {
     }
 
     pub(super) fn island_surfaces(&self) -> impl Iterator<Item = Rect> {
-        let bottom = self.terminal.or(self.problems);
+        let bottom = self.terminal.or(self.problems).or(self.server);
         let between = |mut rect: Rect, right: bool| {
             // Закрашиваем только внутренние стыки, оставляя наружные отступы,
             // клип содержимого и зону перетаскивания на прежних местах.
@@ -377,6 +414,24 @@ mod tests {
 
     fn window() -> Rect {
         Rect::from_min_size(pos2(0., 0.), vec2(680., 420.))
+    }
+
+    #[test]
+    fn server_bottom_uses_its_own_ratio_and_shared_divider() {
+        let mut state = Presentation::default();
+        state.dispatch(Action::ResizePanel(PanelId::Terminal, 2000));
+        state.dispatch(Action::ResizePanel(PanelId::Server, 5800));
+        let terminal = WorkbenchLayout::new(window(), &state.model())
+            .terminal
+            .unwrap();
+        state.dispatch(Action::ActivatePanel(PanelId::Server));
+        let layout = WorkbenchLayout::new(window(), &state.model());
+        let server = layout.server.unwrap();
+        assert!(layout.terminal.is_none() && layout.problems.is_none());
+        assert!(server.height() > terminal.height());
+        assert!((server.top() - layout.editor.bottom() - metrics::ISLAND_GAP).abs() < 0.01);
+        assert!(layout.dividers.iter().any(|d| d.panel == PanelId::Server));
+        assert!(layout.island_surfaces().any(|r| r == server));
     }
 
     #[test]

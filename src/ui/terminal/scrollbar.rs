@@ -348,7 +348,7 @@ mod tests {
     use crate::theme::ISLAND_DARK;
     use crate::ui::test_support::HeadlessContextExt;
     use eframe::egui::{Context, Modifiers, Pos2, RawInput, pos2, vec2};
-    use msstudio::terminal::{RGB, Sessions};
+    use msstudio::terminal::{RGB, SessionGroup, Sessions};
 
     fn screen(history_size: usize, scroll_offset: usize) -> Screen {
         Screen {
@@ -407,7 +407,7 @@ mod tests {
     impl Harness {
         fn new() -> Self {
             let mut tabs = Sessions::default();
-            tabs.open(|| ()).unwrap();
+            tabs.open(SessionGroup::Shell, || ()).unwrap();
             let mut harness = Self {
                 context: Context::default(),
                 state: State::default(),
@@ -437,7 +437,7 @@ mod tests {
                             ui,
                             View {
                                 track: bounds(),
-                                tab: self.tabs.active_id().unwrap(),
+                                tab: self.tabs.active_id(SessionGroup::Shell).unwrap(),
                                 screen: &self.screen,
                                 palette: &ISLAND_DARK,
                                 interactive: self.interactive,
@@ -539,7 +539,7 @@ mod tests {
             h.frame(0.01, vec![press(grab, PointerButton::Primary, true)])
                 .0
         );
-        h.tabs.open(|| ()).unwrap();
+        h.tabs.open(SessionGroup::Shell, || ()).unwrap();
         let late = pos2(100., 50.);
         assert_eq!(
             h.frame(0.01, vec![Event::PointerMoved(late)]),

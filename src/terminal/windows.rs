@@ -100,21 +100,20 @@ impl Port {
         *self.failure.lock().unwrap() = Some(failure);
         self.control.notify();
     }
-    fn timeout(&self) -> u32 {
-        self.ingress
+    fn timeout(&self, metrics_deadline: Option<Instant>) -> u32 {
+        let parser_deadline = self
+            .ingress
             .lock()
             .unwrap()
             .parser
             .sync_timeout()
-            .sync_timeout()
-            .map(|deadline| {
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_nanos()
-                    .div_ceil(1_000_000)
-                    .min((INFINITE - 1) as u128) as u32
-            })
-            .unwrap_or(INFINITE)
+            .sync_timeout();
+        metrics::timeout_millis(
+            metrics::earliest(parser_deadline, metrics_deadline),
+            Instant::now(),
+            INFINITE - 1,
+        )
+        .unwrap_or(INFINITE)
     }
 }
 fn unavailable(shared: &Shared) {
@@ -338,6 +337,7 @@ fn run_command(
         return Ok(None);
     }
     pty.process = Some(spawn(pty.console())?);
+    let mut server_metrics = server.then(|| metrics::Sampler::new(Instant::now()));
     {
         let mut status = shared.mail.status.lock().unwrap();
         if *status == Status::Starting {
@@ -406,11 +406,27 @@ fn run_command(
             drop(queue);
             shared.mail.changed();
         }
+        if let Some(sampler) = &mut server_metrics
+            && sampler.sample(&shared.mail.metrics, Instant::now(), || {
+                pty.process().read_metrics()
+            })
+        {
+            (shared.mail.wake)();
+        }
+        let deadline = server_metrics.as_ref().and_then(metrics::Sampler::deadline);
         let result = unsafe {
-            WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, port.timeout())
+            WaitForMultipleObjects(
+                handles.len() as u32,
+                handles.as_ptr(),
+                0,
+                port.timeout(deadline),
+            )
         };
         match result {
-            WAIT_OBJECT_0 => break pty.process().exit_code(),
+            WAIT_OBJECT_0 => {
+                shared.mail.metrics.set_enabled(false);
+                break pty.process().exit_code();
+            }
             value if value == WAIT_OBJECT_0 + 1 => {}
             WAIT_TIMEOUT => {
                 let mut ingress = port.ingress.lock().unwrap();
