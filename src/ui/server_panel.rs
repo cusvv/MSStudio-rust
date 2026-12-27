@@ -16,6 +16,12 @@ use super::{
     widgets::{color, header_divider, section, text, text_width},
 };
 
+const METRIC_ROW_HEIGHT: f32 = 28.;
+const METRIC_STACKED_ROW_HEIGHT: f32 = 33.;
+const METRIC_INSET_Y: f32 = 7.;
+pub(super) const MIN_HEIGHT: f32 =
+    metrics::PANE_HEADER_HEIGHT + 3. * METRIC_STACKED_ROW_HEIGHT + 2. * METRIC_INSET_Y;
+
 /// Полоса разделителя не входит в зоны ввода PTY или метрик. Доля
 /// относится к оставшейся полезной ширине, а не к фиксированному зазору.
 struct Split {
@@ -150,7 +156,7 @@ fn draw_metrics(
     ];
     let values = values(sample, language);
     let inset = (rect.width() * 0.12).min(12.);
-    let content = rect.shrink2(eframe::egui::vec2(inset, 7.));
+    let content = rect.shrink2(eframe::egui::vec2(inset, METRIC_INSET_Y));
     let painter = child.painter().with_clip_rect(rect);
     // В узкой полосе значения под названиями, не перекрывают соседнюю
     // консоль. Высота ограничивается фактическим pane, скролл не нужен.
@@ -160,7 +166,11 @@ fn draw_metrics(
             + 12.
             > content.width()
     });
-    let row_height = if stacked { 43. } else { 28. };
+    let row_height = if stacked {
+        METRIC_STACKED_ROW_HEIGHT
+    } else {
+        METRIC_ROW_HEIGHT
+    };
     for (index, ((label, hint), value)) in labels.into_iter().zip(hints).zip(values).enumerate() {
         let top = content.top() + index as f32 * row_height;
         let row = Rect::from_min_max(
@@ -189,7 +199,7 @@ fn draw_metrics(
             );
             text(
                 &painter,
-                pos2(row.left(), top + 25.),
+                pos2(row.left(), top + 23.),
                 Align2::LEFT_CENTER,
                 &value,
                 metrics::BODY_SIZE,
@@ -265,6 +275,13 @@ impl Studio {
         actions.extend(split.interact(&ui, ratio));
         let console = split.console;
         let metrics_rect = split.metrics;
+        #[cfg(test)]
+        {
+            use super::test_support::ui_lab::observe::region;
+            region(&ui, "server.console", console);
+            region(&ui, "server.divider", split.divider);
+            region(&ui, "server.metrics", metrics_rect);
+        }
         self.terminal.draw(
             &mut ui,
             console,
