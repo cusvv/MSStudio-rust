@@ -1659,6 +1659,10 @@ mod tests {
             artifacts: false,
         });
         let live = state.take_build_request().unwrap();
+        assert!(
+            !live.artifacts,
+            "ordinary tree events must not re-read JARs"
+        );
         let result = repo.inspect_build_cancellable(
             &live.scope,
             live.tree_mode,
@@ -2731,37 +2735,39 @@ mod tests {
             }),
             ..IoHost::headless()
         };
-        let wait_for_wake = |start: Instant, message: &str| {
-            let remaining = Duration::from_secs(5).saturating_sub(start.elapsed());
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let wait_for_wake = |until: Instant, message: &str| {
+            let remaining = until.saturating_duration_since(Instant::now());
+            // Even a pending/unrelated wake must not extend the scenario's
+            // absolute deadline: recv_timeout(0) could still return a message.
+            assert!(!remaining.is_zero(), "{message}");
             ready
                 .recv_timeout(remaining)
                 .unwrap_or_else(|_| panic!("{message}"));
         };
-        let get_event = |io: &mut ProjectIo, state: &mut Presentation| {
-            let start = Instant::now();
+        let get_event = |io: &mut ProjectIo, state: &mut Presentation, until: Instant| {
             let scope = state.sync_build_watch();
             loop {
                 if let Some(event) = io.poll_build_watch(&context, scope.clone()) {
                     assert!(event.available);
                     return event;
                 }
-                wait_for_wake(start, "нет события ОС");
+                wait_for_wake(until, "нет события ОС");
             }
         };
-        let apply = |io: &mut ProjectIo, state: &mut Presentation| {
-            let event = get_event(io, state);
+        let apply = |io: &mut ProjectIo, state: &mut Presentation, until: Instant| {
+            let event = get_event(io, state, until);
             let artifacts = event.artifacts;
             state.build_watch_event(event);
             let request = state.take_build_request().unwrap();
             assert_eq!(request.artifacts, artifacts);
             io.submit_build(&context, request);
-            let start = Instant::now();
             loop {
                 if let Some((request, result)) = io.take_build_completed() {
                     state.complete_build(request, Ok(result.unwrap()));
                     return artifacts;
                 }
-                wait_for_wake(start, "нет снимка панели");
+                wait_for_wake(until, "нет снимка панели");
             }
         };
         // Native notifications may coalesce with unrelated conservative full
@@ -2769,28 +2775,28 @@ mod tests {
         let apply_until = |io: &mut ProjectIo,
                            state: &mut Presentation,
                            expected: &dyn Fn(&Presentation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let until = deadline();
             let mut artifacts = false;
             loop {
-                artifacts |= apply(io, state);
+                artifacts |= apply(io, state, until);
                 if expected(state) {
                     return artifacts;
                 }
                 assert!(
-                    Instant::now() < deadline,
+                    Instant::now() < until,
                     "панель не отразила изменение файловой системы"
                 );
             }
         };
         let get_artifact_event = |io: &mut ProjectIo, state: &mut Presentation| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let until = deadline();
             loop {
-                let event = get_event(io, state);
+                let event = get_event(io, state, until);
                 if event.artifacts {
                     return event;
                 }
                 state.build_watch_event(event);
-                assert!(Instant::now() < deadline, "нет события изменения JAR");
+                assert!(Instant::now() < until, "нет события изменения JAR");
             }
         };
         let rows = |state: &Presentation| {
@@ -2807,24 +2813,26 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert!(apply(&mut io, &mut state)); // ready закрывает окно до установки watch
+        assert!(apply(&mut io, &mut state, deadline())); // ready закрывает окно до установки watch
         fs::create_dir(plugins.join(".paper-remapped")).unwrap();
-        apply(&mut io, &mut state);
-        assert!(
-            !rows(&state)
-                .iter()
-                .any(|(row, _)| row.label.as_ref() == ".paper-remapped")
-        );
         fs::create_dir(plugins.join(".ordinary")).unwrap();
+        // Seeing the ordinary directory proves this snapshot was refreshed
+        // after both creations; absence on the previous tree proves nothing.
         apply_until(&mut io, &mut state, &|state| {
             rows(state)
                 .iter()
                 .any(|(row, _)| row.label.as_ref() == ".ordinary")
         });
+        let refreshed = rows(&state);
         assert!(
-            rows(&state)
+            refreshed
                 .iter()
                 .any(|(row, _)| row.label.as_ref() == ".ordinary")
+        );
+        assert!(
+            !refreshed
+                .iter()
+                .any(|(row, _)| row.label.as_ref() == ".paper-remapped")
         );
         let first_row = rows(&state).into_iter().next().unwrap();
         assert_eq!(first_row.1.as_deref(), Some("1"));
@@ -2860,8 +2868,24 @@ mod tests {
             .first()
             .is_some_and(|(_, version)| version.as_deref() == Some("2"))));
         assert_eq!(rows(&state)[0].1.as_deref(), Some("2"));
+        assert!(rows(&state).iter().any(|(row, _)| row.id == child.id));
         fs::remove_file(config).unwrap();
-        apply(&mut io, &mut state);
+        // Observe removal from the refreshed, still expanded folder before
+        // checking that its dirty document survives in the editor.
+        apply_until(&mut io, &mut state, &|state| {
+            let refreshed = rows(state);
+            !refreshed
+                .iter()
+                .any(|(row, _)| row.id == child.id || row.label.as_ref() == "config.yml")
+                && refreshed
+                    .iter()
+                    .any(|(row, _)| row.label.as_ref() == "new.yml")
+        });
+        assert!(
+            !rows(&state)
+                .iter()
+                .any(|(row, _)| row.id == child.id || row.label.as_ref() == "config.yml")
+        );
         assert!(
             state
                 .model()
