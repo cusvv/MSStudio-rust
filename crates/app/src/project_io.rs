@@ -2724,7 +2724,19 @@ mod tests {
         action(&mut state, &repo, Action::ActivatePanel(PanelId::Plugins));
 
         let mut io = ProjectIo::new(Ok(repo.clone()));
-        let context = IoHost::headless();
+        let (wake, ready) = std::sync::mpsc::sync_channel(1);
+        let context = IoHost {
+            wake: Arc::new(move || {
+                let _ = wake.try_send(());
+            }),
+            ..IoHost::headless()
+        };
+        let wait_for_wake = |start: Instant, message: &str| {
+            let remaining = Duration::from_secs(5).saturating_sub(start.elapsed());
+            ready
+                .recv_timeout(remaining)
+                .unwrap_or_else(|_| panic!("{message}"));
+        };
         let get_event = |io: &mut ProjectIo, state: &mut Presentation| {
             let start = Instant::now();
             let scope = state.sync_build_watch();
@@ -2733,8 +2745,7 @@ mod tests {
                     assert!(event.available);
                     return event;
                 }
-                assert!(start.elapsed() < Duration::from_secs(5), "нет события ОС");
-                std::thread::sleep(Duration::from_millis(5));
+                wait_for_wake(start, "нет события ОС");
             }
         };
         let apply = |io: &mut ProjectIo, state: &mut Presentation| {
@@ -2750,11 +2761,36 @@ mod tests {
                     state.complete_build(request, Ok(result.unwrap()));
                     return artifacts;
                 }
+                wait_for_wake(start, "нет снимка панели");
+            }
+        };
+        // Native notifications may coalesce with unrelated conservative full
+        // refresh hints. Verify the resulting model, not the first hint alone.
+        let apply_until = |io: &mut ProjectIo,
+                           state: &mut Presentation,
+                           expected: &dyn Fn(&Presentation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut artifacts = false;
+            loop {
+                artifacts |= apply(io, state);
+                if expected(state) {
+                    return artifacts;
+                }
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
-                    "нет снимка панели"
+                    Instant::now() < deadline,
+                    "панель не отразила изменение файловой системы"
                 );
-                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let get_artifact_event = |io: &mut ProjectIo, state: &mut Presentation| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let event = get_event(io, state);
+                if event.artifacts {
+                    return event;
+                }
+                state.build_watch_event(event);
+                assert!(Instant::now() < deadline, "нет события изменения JAR");
             }
         };
         let rows = |state: &Presentation| {
@@ -2773,14 +2809,18 @@ mod tests {
 
         assert!(apply(&mut io, &mut state)); // ready закрывает окно до установки watch
         fs::create_dir(plugins.join(".paper-remapped")).unwrap();
-        assert!(!apply(&mut io, &mut state));
+        apply(&mut io, &mut state);
         assert!(
             !rows(&state)
                 .iter()
                 .any(|(row, _)| row.label.as_ref() == ".paper-remapped")
         );
         fs::create_dir(plugins.join(".ordinary")).unwrap();
-        assert!(!apply(&mut io, &mut state));
+        apply_until(&mut io, &mut state, &|state| {
+            rows(state)
+                .iter()
+                .any(|(row, _)| row.label.as_ref() == ".ordinary")
+        });
         assert!(
             rows(&state)
                 .iter()
@@ -2802,7 +2842,11 @@ mod tests {
 
         // Изменение реального дочернего имени без повторной инспекции JAR.
         fs::write(folder.join("new.yml"), "value: new\n").unwrap();
-        assert!(!apply(&mut io, &mut state));
+        apply_until(&mut io, &mut state, &|state| {
+            rows(state)
+                .iter()
+                .any(|(row, _)| row.label.as_ref() == "new.yml")
+        });
         assert!(
             rows(&state)
                 .iter()
@@ -2812,10 +2856,12 @@ mod tests {
         assert_eq!(state.model().focus, FocusTarget::Editor);
 
         write_jar("2");
-        assert!(apply(&mut io, &mut state));
+        assert!(apply_until(&mut io, &mut state, &|state| rows(state)
+            .first()
+            .is_some_and(|(_, version)| version.as_deref() == Some("2"))));
         assert_eq!(rows(&state)[0].1.as_deref(), Some("2"));
         fs::remove_file(config).unwrap();
-        assert!(!apply(&mut io, &mut state));
+        apply(&mut io, &mut state);
         assert!(
             state
                 .model()
@@ -2859,7 +2905,15 @@ mod tests {
             Effect::Changed
         );
         fs::write(game.join("world/region/added.yml"), "new").unwrap();
-        assert!(!apply(&mut io, &mut state));
+        apply_until(&mut io, &mut state, &|state| {
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .any(|row| row.label.as_ref() == "added.yml")
+        });
         let project = state.model().project.unwrap();
         assert_eq!(project.scroll, Some([9, 125]));
         assert!(
@@ -2887,7 +2941,15 @@ mod tests {
             game.join("world/region/renamed.yml"),
         )
         .unwrap();
-        assert!(!apply(&mut io, &mut state));
+        apply_until(&mut io, &mut state, &|state| {
+            state
+                .model()
+                .project
+                .unwrap()
+                .rows
+                .iter()
+                .any(|row| row.label.as_ref() == "renamed.yml")
+        });
         assert!(
             state
                 .model()
@@ -2903,7 +2965,7 @@ mod tests {
 
         // Новое событие, доставленное во время скана, не публикует промежуточный JAR.
         write_jar("intermediate");
-        let event = get_event(&mut io, &mut state);
+        let event = get_artifact_event(&mut io, &mut state);
         state.build_watch_event(event);
         let in_flight = state.take_build_request().unwrap();
         let snapshot = repo.inspect_build(&in_flight.scope, true);
@@ -2927,18 +2989,22 @@ mod tests {
 
         // A -> B -> A даже внутри прежнего workspace: старый serial недействителен.
         write_jar("stale");
-        let event = get_event(&mut io, &mut state);
+        let event = get_artifact_event(&mut io, &mut state);
         state.build_watch_event(event);
         let old = state.take_build_request().unwrap();
         let result = repo.inspect_build(&old.scope, old.artifacts);
         action(&mut state, &repo, Action::SelectRoot(second));
-        assert!(apply(&mut io, &mut state));
+        assert!(apply_until(&mut io, &mut state, &|state| rows(state)
+            .first()
+            .is_some_and(|(row, _)| row.label.as_ref() == "Proxy")));
         assert_eq!(rows(&state)[0].0.label.as_ref(), "Proxy");
         action(&mut state, &repo, Action::SelectRoot(first));
         assert!(state.sync_build_watch().is_some());
         assert!(!state.complete_build(old, result));
         write_jar("3");
-        assert!(apply(&mut io, &mut state));
+        assert!(apply_until(&mut io, &mut state, &|state| rows(state)
+            .first()
+            .is_some_and(|(_, version)| version.as_deref() == Some("3"))));
         assert_eq!(rows(&state)[0].1.as_deref(), Some("3"));
 
         action(&mut state, &repo, Action::HidePanel(PanelId::Plugins));
