@@ -87,7 +87,7 @@ impl DropView {
         let view = Self::visible(context)?;
         presentation
             .import_target(view.epoch, view.root, view.folder_at(position)?)
-            .filter(|target| target.revision == view.revision)
+            .filter(|target| target.revision() == view.revision)
     }
 }
 
